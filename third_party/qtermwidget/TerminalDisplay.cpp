@@ -41,6 +41,8 @@
 #include <QToolTip>
 #include <QRegularExpression>
 #include <QStyle>
+#include <QVarLengthArray>
+#include <QtMath>
 #include <QTimer>
 #include <QtDebug>
 #include <QUrl>
@@ -280,8 +282,8 @@ bool TerminalDisplay::isLineChar(Character c) const {
     return _drawLineChars && c.isLineChar();
 }
 
-bool TerminalDisplay::isLineCharString(const std::wstring& string) const {
-    return string.length() > 0 && _drawLineChars && (string[0] & 0xFF80) == 0x2500;
+bool TerminalDisplay::isLineCharString(const std::u32string& string) const {
+    return string.length() > 0 && _drawLineChars && string[0] >= 0x2500 && string[0] <= 0x259F;
 }
 
 
@@ -297,33 +299,49 @@ unsigned short Konsole::vt100_graphics[32] =
 
 void TerminalDisplay::fontChange(const QFont&)
 {
-  QFontMetrics fm(font());
-  _fontHeight = fm.height() + _lineSpacing;
+  // Fractional metrics: at scale factors like 125% the real advance of a
+  // character is rarely a whole number of pixels. The cell is a whole number
+  // (the rounded advance); text is placed on that grid glyph by glyph (see
+  // drawGridText()), so it does not matter that the two differ slightly.
+  const QFontMetricsF fm(font());
+  const int repLength = static_cast<int>(qstrlen(REPCHAR));
+  const qreal repWidth = fm.horizontalAdvance(QLatin1String(REPCHAR));
+
+  _fontHeight = qMax(1, qCeil(fm.ascent() + fm.descent() - 0.01)) + static_cast<int>(_lineSpacing);
 
   // waba TerminalDisplay 1.123:
   // "Base character width on widest ASCII character. This prevents too wide
   //  characters in the presence of double wide (e.g. Japanese) characters."
   // Get the width from representative normal width characters
-  _fontWidth = qRound(static_cast<double>(fm.horizontalAdvance(QLatin1String(REPCHAR)))/static_cast<double>(qstrlen(REPCHAR)));
+  _fontWidth = qMax(1, qRound(repWidth / repLength));
 
-  _fixedFont = true;
+  _fontAscent = qRound(fm.ascent());
 
-  int fw = fm.horizontalAdvance(QLatin1Char(REPCHAR[0]));
-  for(unsigned int i=1; i< qstrlen(REPCHAR); i++)
+  // The real advance of a character is rarely exactly the cell width (7.98
+  // pixels in a cell of 8, say). Text is drawn with the difference as letter
+  // spacing, which makes every character advance by exactly one cell. Letter
+  // spacing switches ligatures off, though: when those are wanted, text is
+  // drawn without it, in pieces short enough not to drift by half a pixel.
+  _charAdvance = repWidth / repLength;
+  const qreal difference = _fontWidth - _charAdvance;
+  _letterSpacing = 0;
+  _pieceLimit = 100000;
+  if (qAbs(difference) > 0.001)
   {
-    if (fw != fm.horizontalAdvance(QLatin1Char(REPCHAR[i])))
-    {
-      _fixedFont = false;
-      break;
-    }
+      if (_ligatures)
+          _pieceLimit = qMax(1, static_cast<int>(0.5 / qAbs(difference)));
+      else
+          _letterSpacing = difference;
   }
+  _plainChars.clear();
 
-  _fixedFont_original = _fixedFont;
-
-  if (_fontWidth < 1)
-    _fontWidth=1;
-
-  _fontAscent = fm.ascent();
+  // A bold face that is wider than the regular one (typically a bold that the
+  // system synthesizes, for a family that has none) does not fit the cells:
+  // such a font shows "bold" text with the intense colour only.
+  QFont bold(font());
+  bold.setBold(true);
+  const qreal boldWidth = QFontMetricsF(bold).horizontalAdvance(QLatin1String(REPCHAR));
+  _boldFits = font().bold() || qAbs(boldWidth - repWidth) / repLength < 0.1;
 
   emit changedFontMetricSignal( _fontHeight, _fontWidth );
   propagateSize();
@@ -378,8 +396,26 @@ void TerminalDisplay::setVTFont(const QFont& f)
   // italic, etc) are stored in QFont independently, in almost all cases styleName is not needed.
   font.setStyleName(QString());
 
+  // Programming ligatures ("->" drawn as an arrow, "!=" as a crossed equals
+  // sign...) join characters that a terminal keeps in separate cells, and
+  // change under the cursor while typing: off unless asked for.
+  font.clearFeatures();
+  if (!_ligatures)
+  {
+      for (const char* tag : {"liga", "clig", "calt", "dlig"})
+          font.setFeature(*QFont::Tag::fromString(tag), 0);
+  }
+
   QWidget::setFont(font);
   fontChange(font);
+}
+
+void TerminalDisplay::setLigatures(bool enabled)
+{
+  if (_ligatures == enabled)
+      return;
+  _ligatures = enabled;
+  setVTFont(font());
 }
 
 void TerminalDisplay::setFont(const QFont &)
@@ -402,6 +438,11 @@ TerminalDisplay::TerminalDisplay(QWidget *parent)
 ,_fontWidth(1)
 ,_fontAscent(1)
 ,_boldIntense(true)
+,_boldFits(true)
+,_ligatures(false)
+,_charAdvance(1)
+,_letterSpacing(0)
+,_pieceLimit(100000)
 ,_lines(1)
 ,_columns(1)
 ,_usedLines(1)
@@ -737,7 +778,52 @@ static void drawOtherChar(QPainter& paint, int x, int y, int w, int h, uchar cod
     }
 }
 
-void TerminalDisplay::drawLineCharString(    QPainter& painter, int x, int y, const std::wstring& str,
+// Block elements U+2580..U+259F (bars, halves, quadrants, shades). Drawn as
+// rectangles that fill their share of the cell exactly, so neighbouring cells
+// join without the seams and uneven steps a font's own glyphs leave when they
+// are not exactly one cell big.
+static void drawBlockChar(QPainter& paint, int x, int y, int w, int h, uint code)
+{
+    const QColor color = paint.pen().color();
+    const int halfW = w / 2;
+    const int halfH = h / 2;
+    auto eighthsH = [h](int n) { return qMax(1, qRound(h * n / 8.0)); };
+    auto eighthsW = [w](int n) { return qMax(1, qRound(w * n / 8.0)); };
+
+    if (code == 0x2580)                             // upper half
+        paint.fillRect(x, y, w, halfH, color);
+    else if (code >= 0x2581 && code <= 0x2588)      // lower 1/8 ... full block
+    {
+        const int bh = code == 0x2588 ? h : (code == 0x2584 ? h - halfH : eighthsH(code - 0x2580));
+        paint.fillRect(x, y + h - bh, w, bh, color);
+    }
+    else if (code >= 0x2589 && code <= 0x258F)      // left 7/8 ... 1/8
+        paint.fillRect(x, y, code == 0x258C ? halfW : eighthsW(0x2590 - code), h, color);
+    else if (code == 0x2590)                        // right half
+        paint.fillRect(x + halfW, y, w - halfW, h, color);
+    else if (code >= 0x2591 && code <= 0x2593)      // light, medium, dark shade
+    {
+        QColor shade(color);
+        shade.setAlphaF(0.25 * (code - 0x2590));
+        paint.fillRect(x, y, w, h, shade);
+    }
+    else if (code == 0x2594)                        // upper 1/8
+        paint.fillRect(x, y, w, eighthsH(1), color);
+    else if (code == 0x2595)                        // right 1/8
+        paint.fillRect(x + w - eighthsW(1), y, eighthsW(1), h, color);
+    else if (code >= 0x2596 && code <= 0x259F)      // quadrants
+    {
+        enum { UL = 1, UR = 2, LL = 4, LR = 8 };
+        static const quint8 quadrants[] = { LL, LR, UL, UL|LL|LR, UL|LR, UL|UR|LL, UL|UR|LR, UR, UR|LL, UR|LL|LR };
+        const quint8 q = quadrants[code - 0x2596];
+        if (q & UL) paint.fillRect(x, y, halfW, halfH, color);
+        if (q & UR) paint.fillRect(x + halfW, y, w - halfW, halfH, color);
+        if (q & LL) paint.fillRect(x, y + halfH, halfW, h - halfH, color);
+        if (q & LR) paint.fillRect(x + halfW, y + halfH, w - halfW, h - halfH, color);
+    }
+}
+
+void TerminalDisplay::drawLineCharString(    QPainter& painter, int x, int y, const std::u32string& str,
                                     const Character* attributes) const
 {
         const QPen& currentPen = painter.pen();
@@ -751,6 +837,11 @@ void TerminalDisplay::drawLineCharString(    QPainter& painter, int x, int y, co
 
         for (size_t i=0 ; i < str.length(); i++)
         {
+            if (str[i] >= 0x2580)
+            {
+                drawBlockChar(painter, x + (_fontWidth * static_cast<int>(i)), y, _fontWidth, _fontHeight, static_cast<uint>(str[i]));
+                continue;
+            }
             uint8_t code = static_cast<uint8_t>(str[i] & 0xffU);
             if (LineChars[code])
                 drawLineChar(painter, x + (_fontWidth*i), y, _fontWidth, _fontHeight, code);
@@ -886,12 +977,100 @@ void TerminalDisplay::drawCursor(QPainter& painter,
     }
 }
 
+// Whether 'c' can be drawn as part of a longer piece of text and still land in
+// its cell: the font has it (no fallback font steps in) and its advance is the
+// font's usual one. Remembered per character until the font changes.
+bool TerminalDisplay::isPlainChar(char16_t c) const
+{
+    if (_plainChars.empty())
+        _plainChars.assign(0x10000, 0);
+    quint8& known = _plainChars[c];
+    if (known == 0)
+    {
+        const QFontMetricsF fm(font());
+        const QChar ch(c);
+        known = (!ch.isSurrogate() && fm.inFont(ch) && qAbs(fm.horizontalAdvance(ch) - _charAdvance) < 0.05) ? 1 : 2;
+    }
+    return known == 1;
+}
+
+// Draws 'str' with every character in its own cell, whatever the font says
+// its advance is. cols[i] is the cell (counted from the start of 'rect') of
+// the UTF-16 unit str[i]; several units share a cell when they form one
+// character (a surrogate pair, a base letter with its combining marks).
+//
+// - Ordinary characters are drawn together, in pieces as long as possible;
+//   the painter's font carries a letter spacing that makes their advance
+//   exactly one cell (see fontChange()), so a piece cannot drift.
+// - Anything else - a character from a fallback font, a wide one, one with
+//   combining marks, any character of a font that is not fixed pitch - is
+//   drawn alone: centred when narrower than its cell(s), scaled down to fit
+//   when wider.
+// So text never leaves the grid that the cursor, the selection and the mouse
+// position are computed from.
+void TerminalDisplay::drawGridText(QPainter& painter, const QRect& rect, const QString& str,
+                                   const int* cols, int cells, int baseline)
+{
+    const qsizetype length = str.size();
+    qsizetype pieceStart = -1;   // index in str of the piece being collected, or -1
+    int pieceCell = 0;
+    auto flush = [&](qsizetype end) {
+        if (pieceStart < 0)
+            return;
+        painter.drawText(QPointF(rect.x() + pieceCell * _fontWidth, baseline), str.mid(pieceStart, end - pieceStart));
+        pieceStart = -1;
+    };
+
+    for (qsizetype i = 0; i < length; )
+    {
+        // the characters of one cell, and how many cells it has to itself
+        const int cell = qBound(0, cols[i], cells - 1);
+        qsizetype j = i + 1;
+        while (j < length && cols[j] == cols[i])
+            ++j;
+        const int span = (j < length ? qBound(cell + 1, cols[j], cells) : qMax(cell + 1, cells)) - cell;
+
+        if (j - i == 1 && span == 1 && isPlainChar(str[i].unicode()))
+        {
+            if (pieceStart >= 0 && i - pieceStart >= _pieceLimit)
+                flush(i);
+            if (pieceStart < 0)
+            {
+                pieceStart = i;
+                pieceCell = cell;
+            }
+        }
+        else
+        {
+            flush(i);
+            const QString text = str.mid(i, j - i);
+            if (!(j - i == 1 && text[0].isSpace()))
+            {
+                const qreal room = span * _fontWidth;
+                const qreal width = painter.fontMetrics().horizontalAdvance(text);
+                const qreal x = rect.x() + cell * _fontWidth;
+                if (width - room >= 1.0)
+                {
+                    painter.save();
+                    painter.translate(x, baseline);
+                    painter.scale(room / width, room / width);
+                    painter.drawText(QPointF(0, 0), text);
+                    painter.restore();
+                }
+                else
+                    painter.drawText(QPointF(x + (room - width >= 1.0 ? qFloor((room - width) / 2) : 0), baseline), text);
+            }
+        }
+        i = j;
+    }
+    flush(length);
+}
+
 void TerminalDisplay::drawCharacters(QPainter& painter,
                                      const QRect& rect,
-                                     const std::wstring& text,
+                                     const std::u32string& text,
                                      const Character* style,
-                                     bool invertCharacterColor,
-                                     bool tooWide)
+                                     bool invertCharacterColor)
 {
     // don't draw text which is currently blinking
     if ( _blinking && (style->rendition & RE_BLINK) )
@@ -902,25 +1081,12 @@ void TerminalDisplay::drawCharacters(QPainter& painter,
             return;
 
     // setup bold and underline
-    bool useBold = ((style->rendition & RE_BOLD) && _boldIntense) || font().bold();
+    // (bold only when the bold face fits the cells, see fontChange())
+    const bool useBold = ((style->rendition & RE_BOLD) && _boldIntense && _boldFits) || font().bold();
     const bool useUnderline = style->rendition & RE_UNDERLINE || font().underline();
     const bool useItalic = style->rendition & RE_ITALIC || font().italic();
     const bool useStrikeOut = style->rendition & RE_STRIKEOUT || font().strikeOut();
     const bool useOverline = style->rendition & RE_OVERLINE || font().overline();
-
-    QFont font = painter.font();
-    if (    font.bold() != useBold
-         || font.underline() != useUnderline
-         || font.italic() != useItalic
-         || font.strikeOut() != useStrikeOut
-         || font.overline() != useOverline) {
-       font.setBold(useBold);
-       font.setUnderline(useUnderline);
-       font.setItalic(useItalic);
-       font.setStrikeOut(useStrikeOut);
-       font.setOverline(useOverline);
-       painter.setFont(font);
-    }
 
     // setup pen
     const CharacterColor& textColor = ( invertCharacterColor ? style->backgroundColor : style->foregroundColor );
@@ -934,44 +1100,117 @@ void TerminalDisplay::drawCharacters(QPainter& painter,
 
     // draw text
     if ( isLineCharString(text) )
-        drawLineCharString(painter,rect.x(),rect.y(),text,style);
-    else
     {
-        // Force using LTR as the document layout for the terminal area, because
-        // there is no use cases for RTL emulator and RTL terminal application.
-        //
-        // This still allows RTL characters to be rendered in the RTL way.
-        painter.setLayoutDirection(Qt::LeftToRight);
+        drawLineCharString(painter,rect.x(),rect.y(),text,style);
+        return;
+    }
 
-        if (_bidiEnabled) {
-            if (tooWide)
-            {
-                QRect drawRect(rect.topLeft(), rect.size());
-                drawRect.setHeight(rect.height() + _drawTextAdditionHeight);
-                painter.drawText(drawRect, Qt::AlignBottom, QString::fromStdWString(text));
-            }
-            else
-            {
-                painter.drawText(rect.x(), rect.y() + _fontAscent + _lineSpacing,
-                                 QString::fromStdWString(text));
-            }
-        }
+    // The text as UTF-16, with the cell each unit belongs to. drawContents()
+    // says which cell each character of 'text' is in (_runColumns); for other
+    // callers (the input method's pre-edit string) it follows from the
+    // characters' widths.
+    const bool haveColumns = _runColumns.size() == text.size();
+    QString str;
+    str.reserve(static_cast<qsizetype>(text.size()));
+    QVarLengthArray<int, 256> cols;
+    bool rightToLeft = false;
+    int nextColumn = 0;
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        const char32_t c = static_cast<char32_t>(text[i]);
+        int column;
+        if (haveColumns)
+            column = _runColumns[i];
         else
         {
-            QRect drawRect(rect.topLeft(), rect.size());
-            drawRect.setHeight(rect.height() + _drawTextAdditionHeight);
-            painter.drawText(drawRect, Qt::AlignBottom, LTR_OVERRIDE_CHAR + QString::fromStdWString(text));
+            const int width = konsole_wcwidth(static_cast<char32_t>(c));
+            column = width > 0 ? nextColumn : qMax(0, nextColumn - 1);
+            nextColumn += qMax(0, width);
         }
+        if (c > 0xFFFF)
+        {
+            str += QChar(QChar::highSurrogate(c));
+            str += QChar(QChar::lowSurrogate(c));
+            cols.append(column);
+        }
+        else
+            str += QChar(static_cast<char16_t>(c));
+        cols.append(column);
+
+        if (c >= 0x0590 && !rightToLeft)
+        {
+            switch (QChar::direction(c))
+            {
+            case QChar::DirR: case QChar::DirAL: case QChar::DirRLE: case QChar::DirRLO: case QChar::DirRLI:
+                rightToLeft = true;
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    const int baseline = rect.y() + static_cast<int>(_lineSpacing) / 2 + _fontAscent;
+    QFont font = painter.font();
+
+    if (rightToLeft && _bidiEnabled)
+    {
+        // Right-to-left text is left to Qt as a whole, which reorders it for
+        // display; it is not placed on the cell grid.
+        font.setBold(useBold);
+        font.setUnderline(useUnderline);
+        font.setItalic(useItalic);
+        font.setStrikeOut(useStrikeOut);
+        font.setOverline(useOverline);
+        painter.setFont(font);
+        // Force using LTR as the document layout for the terminal area, because
+        // there is no use cases for RTL emulator and RTL terminal application.
+        painter.setLayoutDirection(Qt::LeftToRight);
+        painter.drawText(rect.x(), baseline, str);
+        return;
+    }
+
+    // Lines are drawn here, not by the font: a font's own underline would be
+    // placed by the text's natural width, not by its cells.
+    font.setBold(useBold);
+    font.setItalic(useItalic);
+    font.setUnderline(false);
+    font.setStrikeOut(false);
+    font.setOverline(false);
+    if (_letterSpacing != 0)
+        font.setLetterSpacing(QFont::AbsoluteSpacing, _letterSpacing);
+    if (font != painter.font())
+        painter.setFont(font);
+
+    const int cells = qMax(1, qMax(rect.width() / _fontWidth, cols.isEmpty() ? 1 : cols.last() + 1));
+    drawGridText(painter, rect, str, cols.constData(), cells, baseline);
+
+    if (useUnderline || useStrikeOut || useOverline)
+    {
+        const QFontMetricsF fm(font, painter.device());
+        const qreal thickness = qMax<qreal>(1, qRound(fm.lineWidth()));
+        auto hline = [&](qreal y) { painter.fillRect(QRectF(rect.x(), qRound(y), rect.width(), thickness), color); };
+        if (useUnderline)
+            hline(qMin<qreal>(baseline + fm.underlinePos(), rect.bottom() + 1 - thickness));
+        if (useStrikeOut)
+            hline(baseline - fm.strikeOutPos());
+        if (useOverline)
+            hline(qMax<qreal>(baseline - fm.overlinePos(), rect.y()));
     }
 }
 
 void TerminalDisplay::drawTextFragment(QPainter& painter ,
                                        const QRect& rect,
-                                       const std::wstring& text,
-                                       const Character* style,
-                                       bool tooWide)
+                                       const std::u32string& text,
+                                       const Character* style)
 {
     painter.save();
+
+    // Nothing of a row is drawn above or below it: a tall glyph from a fallback
+    // font (CJK, emoji) would otherwise leave marks in the neighbouring rows,
+    // which are not repainted with it. Sideways it may overhang (italics).
+    painter.setClipRect(QRect(rect.x() - 4 * _fontWidth, rect.y(), rect.width() + 8 * _fontWidth, rect.height()),
+                        Qt::IntersectClip);
 
     // setup painter
     const QColor foregroundColor = style->foregroundColor.color(_colorTable);
@@ -989,7 +1228,7 @@ void TerminalDisplay::drawTextFragment(QPainter& painter ,
         drawCursor(painter,rect,foregroundColor,backgroundColor,invertCharacterColor);
 
     // draw text
-    drawCharacters(painter,rect,text,style,invertCharacterColor, tooWide);
+    drawCharacters(painter,rect,text,style,invertCharacterColor);
 
     painter.restore();
 }
@@ -1222,7 +1461,7 @@ void TerminalDisplay::updateImage()
   const int linesToUpdate = qMin(this->_lines, qMax(0,lines  ));
   const int columnsToUpdate = qMin(this->_columns,qMax(0,columns));
 
-  wchar_t *disstrU = new wchar_t[columnsToUpdate];
+  char32_t *disstrU = new char32_t[columnsToUpdate];
   char *dirtyMask = new char[columnsToUpdate+2];
   QRegion dirtyRegion;
 
@@ -1246,74 +1485,14 @@ void TerminalDisplay::updateImage()
         }
     }
 
-    QFontMetrics fm(font());
     if (!_resizing) { // not while _resizing, we're expecting a paintEvent
     for (x = 0; x < columnsToUpdate; ++x)
     {
       if ((newLine[x].rendition & RE_BLINK) != 0) {
         _hasBlinker = true;
       }
-
-      // Start drawing if this character or the next one differs.
-      // We also take the next one into account to handle the situation
-      // where characters exceed their cell width.
-      if (dirtyMask[x])
-      {
-        wchar_t c = newLine[x+0].character;
-        if ( !c )
-            continue;
-        int p = 0;
-        disstrU[p++] = c; //fontMap(c);
-        bool lineDraw = isLineChar(newLine[x+0]);
-        bool doubleWidth = (x+1 == columnsToUpdate) ? false : (newLine[x+1].character == 0);
-        int charWidth = fm.horizontalAdvance(QChar(c));
-        bool bigWidth = _fixedFont && !doubleWidth && charWidth > _fontWidth;
-        bool smallWidth = _fixedFont && charWidth < _fontWidth;
-        cr = newLine[x].rendition;
-        _clipboard = newLine[x].backgroundColor;
-        if (newLine[x].foregroundColor != cf) cf = newLine[x].foregroundColor;
-        int lln = columnsToUpdate - x;
-        for (len = 1; len < lln; ++len)
-        {
-            const Character& ch = newLine[x+len];
-
-            if (!ch.character)
-                continue; // Skip trailing part of multi-col chars.
-
-            bool nextIsDoubleWidth = (x+len+1 == columnsToUpdate) ? false : (newLine[x+len+1].character == 0);
-            int nxtCharWidth = fm.horizontalAdvance(QChar(newLine[x+len].character));
-            bool nextIsbigWidth = _fixedFont && !nextIsDoubleWidth && nxtCharWidth > _fontWidth;
-            bool nextIsSmallWidth = _fixedFont && newLine[x+len].character && nxtCharWidth < _fontWidth;
-
-            if (ch.foregroundColor != cf ||
-                ch.backgroundColor != _clipboard ||
-                ch.rendition != cr ||
-                !dirtyMask[x+len] ||
-                isLineChar(ch) != lineDraw ||
-                nextIsDoubleWidth != doubleWidth ||
-                bigWidth || nextIsbigWidth ||
-                smallWidth || nextIsSmallWidth)
-            {
-                break;
-            }
-
-          disstrU[p++] = c; //fontMap(c);
-        }
-
-        std::wstring unistr(disstrU, p);
-
-        bool saveFixedFont = _fixedFont;
-        if (lineDraw)
-           _fixedFont = false;
-        if (doubleWidth)
-           _fixedFont = false;
-
+      if (dirtyMask[x] && newLine[x].character)
         updateLine = true;
-
-        _fixedFont = saveFixedFont;
-        x += len - 1;
-      }
-
     }
     }
 
@@ -1612,6 +1791,47 @@ void TerminalDisplay::paintEvent( QPaintEvent* pe )
   }
   drawInputMethodPreeditString(paint,preeditRect());
   paintFilters(paint);
+  paintSearchHighlight(paint);
+}
+
+void TerminalDisplay::setSearchHighlight(const QRegularExpression &pattern)
+{
+    if (pattern == _searchHighlight)
+        return;
+    _searchHighlight = pattern;
+    update();
+}
+
+// lvdterm: a translucent mark over every match in the lines on screen. The
+// text of a line is taken one UTF-16 unit per column, so that a match's
+// position in it is its column: what does not fit in one unit (the second
+// half of a wide character, characters above U+FFFF, combining sequences)
+// stands as a character that matches nothing.
+void TerminalDisplay::paintSearchHighlight(QPainter &paint)
+{
+    if (!_image || _searchHighlight.pattern().isEmpty() || !_searchHighlight.isValid())
+        return;
+
+    const QColor fill(255, 190, 0, 85);
+    QString text(_columns, QLatin1Char(' '));
+    for (int y = 0; y < _lines; y++)
+    {
+        const Character *line = &_image[loc(0, y)];
+        for (int x = 0; x < _columns; x++)
+        {
+            const char32_t c = line[x].character;
+            const bool single = c != 0 && c <= 0xFFFF && !(line[x].rendition & RE_EXTENDED_CHAR) && !QChar::isSurrogate(c);
+            text[x] = single ? QChar(static_cast<char16_t>(c)) : QChar(0xFFFC);
+        }
+
+        QRegularExpressionMatchIterator matches = _searchHighlight.globalMatch(text);
+        while (matches.hasNext())
+        {
+            const QRegularExpressionMatch match = matches.next();
+            if (match.capturedLength() > 0)
+                paint.fillRect(imageToWidget(QRect(static_cast<int>(match.capturedStart()), y, static_cast<int>(match.capturedLength()), 1)), fill);
+        }
+    }
 }
 
 QPoint TerminalDisplay::cursorPosition() const
@@ -1723,7 +1943,7 @@ void TerminalDisplay::paintFilters(QPainter& painter)
                                         // display in _columns
 
             // ignore whitespace at the end of the lines
-            while ( QChar(_image[loc(endColumn,line)].character).isSpace() && endColumn > 0 )
+            while ( QChar::isSpace(_image[loc(endColumn,line)].character) && endColumn > 0 )
                 endColumn--;
 
             // increment here because the column which we want to set 'endColumn' to
@@ -1775,36 +1995,13 @@ void TerminalDisplay::paintFilters(QPainter& painter)
     }
 }
 
-// NOTE: This should be called only when "_fixedFont" is set to "false" (temporarily).
-int TerminalDisplay::textWidth(const int startColumn, const int length, const int line) const
-{
-  QFontMetrics fm(font());
-  int result = 0;
-  for (int column = 0; column < length; column++)
-  {
-    auto c = _image[loc(startColumn + column, line)];
-    // Take care of double-column characters and those with small widths.
-    // Exclude line characters, as some of them are ambiguous ('A') [1]
-    // [1] http://www.unicode.org/Public/UCD/latest/ucd/EastAsianWidth.txt
-    if (_fixedFont_original && !isLineChar(c))
-    { // c == 0 may happen here after a double-column character
-        result += fm.horizontalAdvance(QLatin1Char(REPCHAR[0]));
-    }
-    else
-    {
-        result += fm.horizontalAdvance(QChar(static_cast<uint>(c.character)));
-    }
-  }
-  return result;
-}
-
 QRect TerminalDisplay::calculateTextArea(int topLeftX, int topLeftY, int startColumn, int line, int length,
                                          const QTransform &textScale) {
   // NOTE: Only the origin offset should be mapped inversely for double width/height lines.
   QPoint origin = textScale.inverted().map(QPoint(_leftMargin + topLeftX, _topMargin + topLeftY));
-  int left = _fixedFont ? _fontWidth * startColumn : textWidth(0, startColumn, line);
+  int left = _fontWidth * startColumn;
   int top = _fontHeight * line;
-  int width = _fixedFont ? _fontWidth * length : textWidth(startColumn, length, line);
+  int width = _fontWidth * length;
   return {origin.x() + left,
           origin.y() + top,
           width,
@@ -1822,9 +2019,8 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
   int rlx = qMin(_usedColumns-1, qMax(0,(rect.right()  - tLx - _leftMargin ) / _fontWidth));
   int rly = qMin(_usedLines-1,   qMax(0,(rect.bottom() - tLy - _topMargin  ) / _fontHeight));
 
-  QFontMetrics fm(font());
   const int numberOfColumns = _usedColumns;
-  std::wstring unistr;
+  std::u32string unistr;
   unistr.reserve(numberOfColumns);
   for (int y = luy; y <= rly; y++)
   {
@@ -1871,30 +2067,27 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
         }
       }
 
-      bool lineDraw = isLineChar(_image[loc(x,y)]);
-      bool doubleWidth = (_image[ qMin(loc(x,y)+1,_imageSize) ].character == 0);
-      int charWidth = fm.horizontalAdvance(QChar(c));
-      bool bigWidth = _fixedFont && !doubleWidth && charWidth > _fontWidth;
-      bool tooWide = bigWidth && charWidth >= 2 * _fontWidth;
-      bool smallWidth = _fixedFont && c && charWidth < _fontWidth;
-      CharacterColor currentForeground = _image[loc(x,y)].foregroundColor;
-      CharacterColor currentBackground = _image[loc(x,y)].backgroundColor;
-      quint8 currentRendition = _image[loc(x,y)].rendition;
+      const bool lineDraw = isLineChar(_image[loc(x,y)]);
+      const bool doubleWidth = (_image[ qMin(loc(x,y)+1,_imageSize) ].character == 0);
+      const CharacterColor currentForeground = _image[loc(x,y)].foregroundColor;
+      const CharacterColor currentBackground = _image[loc(x,y)].backgroundColor;
+      const quint16 currentRendition = _image[loc(x,y)].rendition;
 
-      quint32 nxtC = 0;
-      bool nxtDoubleWidth = false;
-      int nxtCharWidth = 0;
+      // the cell (counted from x) of each character put in unistr: all of the
+      // first cell's so far
+      _runColumns.assign(p, 0);
+
+      // Characters are placed on the cell grid one by one when drawn, so a
+      // run only ends where the colours or the style change (or the kind of
+      // character: line graphics, double width).
       while (x+len <= rlx &&
              _image[loc(x+len,y)].foregroundColor == currentForeground &&
              _image[loc(x+len,y)].backgroundColor == currentBackground &&
              _image[loc(x+len,y)].rendition == currentRendition &&
-             (nxtDoubleWidth = (_image[qMin(loc(x+len,y)+1,_imageSize)].character == 0)) == doubleWidth &&
-             !smallWidth &&
-             !(_fixedFont && (nxtC = _image[loc(x+len,y)].character) && (nxtCharWidth = fm.horizontalAdvance(QChar(nxtC))) < _fontWidth) &&
-             !bigWidth &&
-             !(_fixedFont && !nxtDoubleWidth && nxtC && nxtCharWidth > _fontWidth) &&
-             isLineChar(_image[loc(x+len,y)]) == lineDraw) // Assignment!
+             (_image[qMin(loc(x+len,y)+1,_imageSize)].character == 0) == doubleWidth &&
+             isLineChar(_image[loc(x+len,y)]) == lineDraw)
       {
+        const int before = p;
         c = _image[loc(x+len,y)].character;
         if (_image[loc(x+len,y)].rendition & RE_EXTENDED_CHAR)
         {
@@ -1922,6 +2115,7 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
                 unistr[p++] = c; //fontMap(c);
             }
         }
+        _runColumns.insert(_runColumns.end(), p - before, len);
 
         if (doubleWidth) // assert((_image[loc(x+len,y)+1].character == 0)), see above if condition
           len++; // Skip trailing part of multi-column character
@@ -1930,9 +2124,6 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
       if ((x+len < _usedColumns) && (!_image[loc(x+len,y)].character))
         len++; // Adjust for trailing part of multi-column character
 
-            bool save__fixedFont = _fixedFont;
-         if (lineDraw)
-            _fixedFont = false;
          unistr.resize(p);
 
          // Create a text scaling matrix for double width and double height lines.
@@ -1957,10 +2148,8 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
          drawTextFragment(paint,
                           textArea,
                           unistr,
-                          &_image[loc(x,y)],
-                          tooWide);
-
-         _fixedFont = save__fixedFont;
+                          &_image[loc(x,y)]);
+         _runColumns.clear();
 
          //reset back to single-width, single-height _lines
          paint.setWorldTransform(textScale.inverted(), true);
@@ -2251,6 +2440,15 @@ void TerminalDisplay::mousePressEvent(QMouseEvent* ev)
     else
         emit mouseSignal( 2, charColumn +1, charLine +1 +_scrollBar->value() -_scrollBar->maximum() , 0);
   }
+}
+
+QString TerminalDisplay::linkAt(const QPoint &position) const
+{
+  int charLine, charColumn;
+  getCharacterPosition(position,charLine,charColumn);
+
+  Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine,charColumn);
+  return spot && spot->type() == Filter::HotSpot::Link ? spot->tooltip() : QString();
 }
 
 QList<QAction*> TerminalDisplay::filterActions(const QPoint& position)
@@ -2669,14 +2867,7 @@ void TerminalDisplay::getCharacterPosition(const QPointF& widgetPoint,int& line,
         line = _usedLines - 1;
 
     int x = widgetPoint.x() + _fontWidth / 2.0 - contentsRect().left() - _leftMargin;
-    if ( _fixedFont )
-        column = x / _fontWidth;
-    else
-    {
-        column = 0;
-        while(column + 1 < _usedColumns && x > textWidth(0, column + 1, line))
-            column++;
-    }
+    column = x / _fontWidth;
 
     if ( column < 0 )
         column = 0;
@@ -3078,12 +3269,12 @@ QChar TerminalDisplay::charClass(const Character &ch) const
         const uint* chars = ExtendedCharTable::instance.lookupExtendedChar(ch.character, extendedCharLength);
         if (chars && extendedCharLength > 0)
         {
-            std::wstring str;
+            std::u32string str;
             for (ushort nchar = 0; nchar < extendedCharLength; nchar++)
             {
                 str.push_back(chars[nchar]);
             }
-            const QString s = QString::fromStdWString(str);
+            const QString s = QString::fromStdU32String(str);
             if (_wordCharacters.contains(s, Qt::CaseInsensitive))
                 return QLatin1Char('a');
             bool allLetterOrNumber = true;
@@ -3095,9 +3286,12 @@ QChar TerminalDisplay::charClass(const Character &ch) const
     }
     else
     {
-        const QChar qch(ch.character);
-        if (qch.isSpace())
+        const char32_t c = ch.character;
+        if (QChar::isSpace(c))
             return QLatin1Char(' ');
+        if (c > 0xFFFF) // beyond what a QChar holds: letters are word characters, the rest one class of its own
+            return QChar::isLetterOrNumber(c) ? QChar(QLatin1Char('a')) : QChar(char16_t(0xFFFF));
+        const QChar qch{char16_t(c)};
         if (qch.isLetterOrNumber() || _wordCharacters.contains(qch, Qt::CaseInsensitive ))
             return QLatin1Char('a');
         return qch;
@@ -3209,8 +3403,9 @@ void TerminalDisplay::bracketText(QString& text) const
 bool TerminalDisplay::multilineConfirmation(const QString& text)
 {
     QMessageBox confirmation(this);
-    confirmation.setWindowTitle(tr("Paste multiline text"));
-    confirmation.setText(tr("Are you sure you want to paste this text?"));
+    confirmation.setWindowTitle(tr("Paste Several Lines"));
+    // lvdterm: say how much is about to be typed into the terminal
+    confirmation.setText(tr("Paste %1 lines of text into the terminal?").arg(text.count(QLatin1Char('\r')) + 1));
     confirmation.setDetailedText(text);
     confirmation.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
     // Click "Show details..." to show those by default
@@ -3344,7 +3539,7 @@ void TerminalDisplay::inputMethodEvent( QInputMethodEvent* event )
     QKeyEvent keyEvent(QEvent::KeyPress,0,Qt::NoModifier,event->commitString());
     emit keyPressedSignal(&keyEvent, false);
 
-    _inputMethodData.preeditString = event->preeditString().toStdWString();
+    _inputMethodData.preeditString = event->preeditString().toStdU32String();
     update(preeditRect() | _inputMethodData.previousPreeditRect);
 
     event->accept();

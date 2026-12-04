@@ -53,9 +53,12 @@ private:
     QCheckBox *m_autoReconnectCheck = nullptr;
     QComboBox *m_keyboardProfileCombo = nullptr; // see KeyboardProfiles.h - applies regardless of type
     QComboBox *m_viewerCombo = nullptr; // Terminal or Hex - see ConnectionProfile::Viewer
+    QComboBox *m_colorSchemeCombo = nullptr; // this connection's own colour scheme, or the one from Settings
+    QSpinBox *m_fontSizeSpin = nullptr;      // likewise; its minimum stands for "the one from Settings"
     QCheckBox *m_logSessionCheck = nullptr;
     QLineEdit *m_logFilePathEdit = nullptr;
     QPushButton *m_logFileBrowseButton = nullptr;
+    QSpinBox *m_logMaxSizeSpin = nullptr; // MB before a new log file is started; 0 = never
     // Only ever offered here, per saved connection - not a global
     // AppSettings default, and not on the ad hoc quick-log action.
     QCheckBox *m_logTimestampCheck = nullptr;

@@ -20,6 +20,7 @@ SshSettingsWidget::SshSettingsWidget(QWidget *parent)
     , m_promptUsernameCheck(new QCheckBox(QStringLiteral("Ask each time"), this))
     , m_passwordRadio(new QRadioButton(QStringLiteral("Password"), this))
     , m_keyRadio(new QRadioButton(QStringLiteral("Private key"), this))
+    , m_agentRadio(new QRadioButton(QStringLiteral("SSH agent"), this))
     , m_authStack(new QStackedWidget(this))
     , m_passwordEdit(new QLineEdit(this))
     , m_promptPasswordCheck(new QCheckBox(QStringLiteral("Ask each time"), this))
@@ -49,12 +50,15 @@ SshSettingsWidget::SshSettingsWidget(QWidget *parent)
 
     m_passwordRadio->setChecked(true);
     connect(m_passwordRadio, &QRadioButton::toggled, this, &SshSettingsWidget::updateAuthStack);
+    connect(m_keyRadio, &QRadioButton::toggled, this, &SshSettingsWidget::updateAuthStack);
+    m_agentRadio->setToolTip(QStringLiteral("The keys held by the SSH agent running on this computer"));
 
     auto *authMethodRow = new QWidget(this);
     auto *authMethodLayout = new QHBoxLayout(authMethodRow);
     authMethodLayout->setContentsMargins(0, 0, 0, 0);
     authMethodLayout->addWidget(m_passwordRadio);
     authMethodLayout->addWidget(m_keyRadio);
+    authMethodLayout->addWidget(m_agentRadio);
     authMethodLayout->addStretch();
 
     m_passwordEdit->setEchoMode(QLineEdit::Password);
@@ -91,6 +95,16 @@ SshSettingsWidget::SshSettingsWidget(QWidget *parent)
     m_authStack->addWidget(passwordPage);
     m_authStack->addWidget(keyPage);
 
+    // Nothing to fill in for the agent: it holds the keys.
+#ifdef _WIN32
+    auto *agentNote = new QLabel(QStringLiteral("Uses the keys of the OpenSSH Authentication Agent service, or of Pageant."), this);
+#else
+    auto *agentNote = new QLabel(QStringLiteral("Uses the keys of the running ssh-agent (SSH_AUTH_SOCK)."), this);
+#endif
+    agentNote->setWordWrap(true);
+    agentNote->setEnabled(false); // dimmed: a note
+    m_authStack->addWidget(agentNote);
+
     auto *form = new QFormLayout(this);
     form->setContentsMargins(0, 0, 0, 0);
     form->addRow(QStringLiteral("Host:"), m_hostEdit);
@@ -120,7 +134,7 @@ SshSettingsWidget::SshSettingsWidget(QWidget *parent)
 
 void SshSettingsWidget::updateAuthStack()
 {
-    m_authStack->setCurrentIndex(m_passwordRadio->isChecked() ? 0 : 1);
+    m_authStack->setCurrentIndex(m_passwordRadio->isChecked() ? 0 : m_keyRadio->isChecked() ? 1 : 2);
 }
 
 void SshSettingsWidget::browseForKeyFile()
@@ -144,6 +158,8 @@ SshConnectionSettings SshSettingsWidget::settings() const
         s.authMethod = SshConnectionSettings::AuthMethod::PublicKey;
         s.privateKeyPath = m_keyPathEdit->text().trimmed();
         s.passphrase = m_passphraseEdit->text();
+    } else if (m_agentRadio->isChecked()) {
+        s.authMethod = SshConnectionSettings::AuthMethod::Agent;
     } else {
         s.authMethod = SshConnectionSettings::AuthMethod::Password;
         s.password = m_passwordEdit->text();
@@ -165,6 +181,8 @@ void SshSettingsWidget::setSettings(const SshConnectionSettings &settings)
         m_keyRadio->setChecked(true);
         m_keyPathEdit->setText(settings.privateKeyPath);
         m_passphraseEdit->setText(settings.passphrase);
+    } else if (settings.authMethod == SshConnectionSettings::AuthMethod::Agent) {
+        m_agentRadio->setChecked(true);
     } else {
         m_passwordRadio->setChecked(true);
         m_passwordEdit->setText(settings.password);

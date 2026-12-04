@@ -50,11 +50,21 @@ ConnectionProfile::Viewer viewerFromString(const QString &s)
 
 QString authMethodToString(SshConnectionSettings::AuthMethod m)
 {
-    return m == SshConnectionSettings::AuthMethod::PublicKey ? QStringLiteral("publickey") : QStringLiteral("password");
+    switch (m) {
+    case SshConnectionSettings::AuthMethod::PublicKey:
+        return QStringLiteral("publickey");
+    case SshConnectionSettings::AuthMethod::Agent:
+        return QStringLiteral("agent");
+    case SshConnectionSettings::AuthMethod::Password:
+        break;
+    }
+    return QStringLiteral("password");
 }
 
 SshConnectionSettings::AuthMethod authMethodFromString(const QString &s)
 {
+    if (s == QStringLiteral("agent"))
+        return SshConnectionSettings::AuthMethod::Agent;
     return s == QStringLiteral("publickey") ? SshConnectionSettings::AuthMethod::PublicKey : SshConnectionSettings::AuthMethod::Password;
 }
 
@@ -87,7 +97,13 @@ QJsonObject ConnectionProfile::toJson() const
     o[QStringLiteral("logSessionToFile")] = logSessionToFile;
     o[QStringLiteral("logFilePath")] = logFilePath;
     o[QStringLiteral("logIncludeTimestamps")] = logIncludeTimestamps;
+    if (logMaxSizeMb > 0)
+        o[QStringLiteral("logMaxSizeMb")] = logMaxSizeMb;
     o[QStringLiteral("viewer")] = viewerToString(viewer);
+    if (!colorScheme.isEmpty())
+        o[QStringLiteral("colorScheme")] = colorScheme;
+    if (fontSize > 0)
+        o[QStringLiteral("fontSize")] = fontSize;
 
     switch (type) {
     case Type::Serial: {
@@ -98,6 +114,10 @@ QJsonObject ConnectionProfile::toJson() const
         s[QStringLiteral("parity")] = static_cast<int>(serial.parity);
         s[QStringLiteral("stopBits")] = static_cast<int>(serial.stopBits);
         s[QStringLiteral("flowControl")] = static_cast<int>(serial.flowControl);
+        s[QStringLiteral("lineEnding")] = static_cast<int>(serial.lineEnding);
+        s[QStringLiteral("localEcho")] = serial.localEcho;
+        s[QStringLiteral("dtr")] = serial.dtr;
+        s[QStringLiteral("rts")] = serial.rts;
         o[QStringLiteral("serial")] = s;
         break;
     }
@@ -169,7 +189,10 @@ ConnectionProfile ConnectionProfile::fromJson(const QJsonObject &object)
     p.logSessionToFile = object[QStringLiteral("logSessionToFile")].toBool(false);
     p.logFilePath = object[QStringLiteral("logFilePath")].toString();
     p.logIncludeTimestamps = object[QStringLiteral("logIncludeTimestamps")].toBool(false);
+    p.logMaxSizeMb = qMax(0, object[QStringLiteral("logMaxSizeMb")].toInt(0));
     p.viewer = viewerFromString(object[QStringLiteral("viewer")].toString());
+    p.colorScheme = object[QStringLiteral("colorScheme")].toString();
+    p.fontSize = object[QStringLiteral("fontSize")].toInt(0);
 
     switch (p.type) {
     case Type::Serial: {
@@ -180,6 +203,10 @@ ConnectionProfile ConnectionProfile::fromJson(const QJsonObject &object)
         p.serial.parity = static_cast<QSerialPort::Parity>(s[QStringLiteral("parity")].toInt(QSerialPort::NoParity));
         p.serial.stopBits = static_cast<QSerialPort::StopBits>(s[QStringLiteral("stopBits")].toInt(QSerialPort::OneStop));
         p.serial.flowControl = static_cast<QSerialPort::FlowControl>(s[QStringLiteral("flowControl")].toInt(QSerialPort::NoFlowControl));
+        p.serial.lineEnding = static_cast<SerialPortSettings::LineEnding>(qBound(0, s[QStringLiteral("lineEnding")].toInt(0), 2));
+        p.serial.localEcho = s[QStringLiteral("localEcho")].toBool(false);
+        p.serial.dtr = s[QStringLiteral("dtr")].toBool(true);
+        p.serial.rts = s[QStringLiteral("rts")].toBool(true);
         break;
     }
     case Type::Telnet: {

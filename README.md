@@ -62,17 +62,21 @@ the view that actually makes sense for it:
 - **Windows and Linux**: one codebase, native on both. Windows ships as an
   installer and a portable zip; Linux as an AppImage and a `.deb`.
 - **Connections**: Serial (with a live COM-port picker), Telnet, Raw TCP
-  (no Telnet protocol negotiation), SSH (password or key-based auth; a wrong
-  password prompts again instead of failing), and local terminal tabs
-  (cmd/PowerShell on Windows, your shell on Linux).
+  (no Telnet protocol negotiation), SSH (password, key file or SSH agent; a
+  wrong password prompts again instead of failing, and a server's own
+  questions - one-time codes, 2FA - are shown and answered by you), and local
+  terminal tabs (cmd/PowerShell on Windows, your shell on Linux). Serial
+  panes have Send Break, DTR / RTS, local echo and a choice of line ending.
 - **Tabs and splits**: any tab can be split horizontally or vertically,
   duplicating the current connection or starting a new one; each tab shows
   a colored status dot rolled up from every pane inside it. Panes can be
   dragged by their title strip to rearrange them (split on an edge, swap in
   the middle), and a pane's menu offers Split, Close, Respawn Terminal and
   Change Settings.
-- **Saved connections**: a folder-organized dock of saved connections,
-  edited in place (add/edit/duplicate/delete/rename); secrets are
+- **Saved connections**: a folder-organized dock of saved connections with
+  a filter box and a list of the recently used ones, edited in place
+  (add/edit/duplicate/delete/rename), exported to and imported from a file;
+  each can have its own colour scheme and font size. Secrets are
   encrypted at rest with Windows DPAPI, or a libsecret-stored key
   (GNOME Keyring/KWallet) on Linux (still local-machine storage, not a
   secrets vault — the app tells you this up front).
@@ -83,15 +87,21 @@ the view that actually makes sense for it:
 - **SFTP dock**: an Explorer-style details view (Name / Date modified /
   Type / Size) for the currently focused SSH pane's remote filesystem —
   drag-and-drop upload for files and whole folders (recursive), a
-  right-click context menu (rename/delete/download), and a non-blocking
+  right-click context menu (rename/delete/download/permissions), transfers
+  queued one after the other with progress and Cancel, and a non-blocking
   toolbar for everything else. Create new files and edit remote text files
   in a built-in editor with syntax highlighting and find.
 - **Terminal niceties**: auto-copy on selection, right-click to paste, a
   status bar context menu (Reconnect / Clear Screen / Clear Buffer)
-  mirrored in a "Terminal" menu, Ctrl+Shift+F scrollback search (also in
-  Hex panes), Ctrl+Shift+C/V copy/paste, a Settings > Keyboard Shortcuts
+  mirrored in a "Terminal" menu, Ctrl+Shift+F scrollback search with every
+  match highlighted and counted (also in Hex panes), Ctrl+click on a link,
+  Ctrl+wheel zoom, a configurable scrollback size, a prompt before pasting
+  several lines, "Send Input to All Panes" of a split tab,
+  Ctrl+Shift+C/V copy/paste, a Settings > Keyboard Shortcuts
   page where every shortcut is rebindable and custom shortcuts can type a
-  piece of text into the terminal, session logging to a file (with an optional per-line timestamp), and selectable
+  piece of text into the terminal, session logging to a file (optional
+  per-line timestamps, date / time / host in the file name, a new file every
+  so many MB), and selectable
   keyboard-emulation profiles (Default / Linux Console / VT100) for keys
   that differ between them (arrows, Home/End, function keys, Backspace).
 - **VNC**: view and control a remote desktop in a pane (or a tab), using
@@ -155,11 +165,26 @@ with [`installer/build-portable.bat`](installer/build-portable.bat) - it
 zips up the same `dist\` folder the installer above packages, into
 `dist\lvdterm-<version>-portable.zip`.
 
+## Command line
+
+```
+lvdterm --profile NAME            a saved connection, by its name or folder/name
+lvdterm ssh [user@]host[:port]    also ssh://user@host:port, -p PORT, -l USER
+lvdterm telnet host[:port]
+lvdterm serial PORT [BAUD]        e.g. serial COM3 115200
+lvdterm vnc host[:display]        host:1 is display 1, host:5901 a port
+lvdterm rdp [user@]host[:port]
+```
+
+Several can be given; each opens in its own tab, after the tabs restored from
+the last session. Passwords are asked for, never taken from the command line.
+`lvdterm --help` shows this list, `lvdterm --version` the version.
+
 ## Building from source
 
 **Prerequisites**
 
-- [Qt 6](https://www.qt.io/download-qt-installer) (developed against 6.11),
+- [Qt 6](https://www.qt.io/download-qt-installer) 6.7 or newer (developed against 6.11),
   with an **llvm-mingw** kit (clang + libc++ targeting mingw-w64) —
   installed via the Qt Maintenance Tool's "Additional Libraries" page.
 - [CMake](https://cmake.org/) 3.25+ and [Ninja](https://ninja-build.org/).
@@ -186,6 +211,18 @@ Inno Setup script above.
 
 A `llvm-mingw` (Debug) preset is also defined, building to
 `build/llvm-mingw/dist/`.
+
+**Tests**
+
+```sh
+cmake --preset llvm-mingw-release -DLVDTERM_BUILD_TESTS=ON
+cmake --build --preset llvm-mingw-release
+ctest --test-dir build/llvm-mingw-release --output-on-failure
+```
+
+The tests (see [`tests/`](tests/CMakeLists.txt)) run without a screen and
+use a work folder of their own, not your settings or saved connections. The
+same option works with the Linux presets.
 
 **Linux**
 

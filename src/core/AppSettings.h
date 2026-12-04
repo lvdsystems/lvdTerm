@@ -25,6 +25,23 @@ public:
 
     QFont terminalFont() const;
     void setTerminalFont(const QFont &font);
+    // The parts of the terminal's look, each saved on its own - so changing
+    // one never rewrites another with whatever a dialog happened to show.
+    QString terminalFontFamily() const; // as saved; may not be installed (terminalFont() then falls back)
+    void setTerminalFontFamily(const QString &family);
+    void setTerminalFontSize(int pointSize);
+    // Zoom: one step bigger (+1) or smaller (-1), or back to the default size (0).
+    static constexpr int kMinFontSize = 6;
+    static constexpr int kMaxFontSize = 36;
+    void zoomTerminalFont(int direction);
+    // Programming ligatures ("->" drawn as an arrow). Off by default: a
+    // terminal keeps every character in its own cell.
+    bool terminalLigatures() const;
+    void setTerminalLigatures(bool enabled);
+    // Extra pixels between the terminal's rows, 0..kMaxLineSpacing.
+    static constexpr int kMaxLineSpacing = 12;
+    int terminalLineSpacing() const;
+    void setTerminalLineSpacing(int pixels);
 
     // See KeyboardProfiles.h - what an ad-hoc quick-connect (or a saved
     // profile with no per-connection override) uses. Defaults to
@@ -92,11 +109,50 @@ public:
     QString knownVncCertificate(const QString &hostPort) const;
     void setKnownVncCertificate(const QString &hostPort, const QString &fingerprint);
 
+    // ---- Terminal behaviour (terminalBehaviourChanged()).
+    // Lines of scrollback each terminal keeps.
+    static constexpr int kMinScrollbackLines = 100;
+    static constexpr int kDefaultScrollbackLines = 5000;
+    static constexpr int kMaxScrollbackLines = 1000000;
+    int scrollbackLines() const;
+    void setScrollbackLines(int lines);
+    // Ask before pasting text of more than one line. On by default.
+    bool confirmMultilinePaste() const;
+    void setConfirmMultilinePaste(bool enabled);
+
+    // What a bell (BEL) from the remote program does. Read when one rings.
+    enum class BellAction
+    {
+        Nothing,
+        Flash,         // the tab's halo, and the taskbar entry when the window is in the background
+        FlashAndSound, // the same, plus the system's sound
+    };
+    BellAction bellAction() const;
+    void setBellAction(BellAction action);
+
+    // The tab takes the title the remote program sets (unless the tab was
+    // renamed by hand). Off by default. Read when a title arrives.
+    bool tabTitleFromProgram() const;
+    void setTabTitleFromProgram(bool enabled);
+
+    // ---- The saved connections tree (ProfileTreeWidget), shared by every
+    // view of it.
+    // The saved connections opened last, newest first, as id strings.
+    static constexpr int kMaxRecentConnections = 5;
+    QStringList recentConnections() const;
+    void noteConnectionUsed(const QString &id);
+    // The folders the user closed, by path (":recent" = the Recent group).
+    // Everything else is shown open.
+    QStringList collapsedConnectionFolders() const;
+    void setConnectionFolderCollapsed(const QString &path, bool collapsed);
+
 signals:
+    void connectionTreeStateChanged(); // recent connections and/or closed folders
     void themeChanged(const QString &theme);
     void tabActivityIndicatorChanged(bool enabled);
     void paneAppearanceChanged(); // pane colours, padding and/or gap
     void terminalAppearanceChanged(); // color scheme and/or font
+    void terminalBehaviourChanged(); // scrollback size, paste confirmation
 
 private:
     AppSettings();

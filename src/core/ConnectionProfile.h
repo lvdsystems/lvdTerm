@@ -46,6 +46,12 @@ struct ConnectionProfile
     bool logSessionToFile = false;
     QString logFilePath;
     bool logIncludeTimestamps = false;
+    // logFilePath may hold placeholders, filled in when logging starts:
+    // %D date (2026-12-04), %T time (153012), %H host or port, %N this
+    // connection's name - see TerminalView::expandLogPath().
+    // Above this size the log moves to "<file>.1" (older ones to .2 ... .5)
+    // and a new one is started. 0 = one file, however big.
+    int logMaxSizeMb = 0;
 
     // What TerminalView shows the incoming bytes as. Hex bypasses the
     // vendored VT100 emulation entirely (see TerminalView/HexDumpWidget) -
@@ -59,6 +65,11 @@ struct ConnectionProfile
         Hex,
     };
     Viewer viewer = Viewer::Terminal;
+
+    // This connection's own look, e.g. a red scheme for production. Empty /
+    // 0 = the ones from Settings. Terminal panes only.
+    QString colorScheme; // one of ColorSchemes::names()
+    int fontSize = 0;    // points
 
     SerialPortSettings serial;
 

@@ -7,6 +7,7 @@
 #include <QPainter>
 #include <QWheelEvent>
 
+#include "core/ShortcutManager.h"
 #include "transports/vnc/VncClient.h"
 
 namespace
@@ -104,9 +105,37 @@ QRectF VncWidget::targetRect() const
     if (!m_client || m_client->framebuffer().isNull())
         return rect();
     const QSizeF fb = m_client->framebuffer().size();
+    if (!m_scaleToFit) {
+        // Actual size: centred where it fits, else slid by the mouse position.
+        auto origin = [](qreal desktop, qreal pane, qreal mouse) {
+            if (desktop <= pane)
+                return (pane - desktop) / 2;
+            return -(desktop - pane) * qBound<qreal>(0, mouse / qMax<qreal>(1, pane - 1), 1);
+        };
+        return QRectF(QPointF(qRound(origin(fb.width(), width(), m_lastMousePos.x())), qRound(origin(fb.height(), height(), m_lastMousePos.y()))), fb);
+    }
     const qreal scale = qMin(width() / fb.width(), height() / fb.height());
     const QSizeF size(fb.width() * scale, fb.height() * scale);
     return QRectF(QPointF((width() - size.width()) / 2, (height() - size.height()) / 2), size);
+}
+
+void VncWidget::setScaleToFit(bool fit)
+{
+    if (m_scaleToFit == fit)
+        return;
+    m_scaleToFit = fit;
+    update();
+}
+
+void VncWidget::sendCtrlAltDel()
+{
+    if (!m_client)
+        return;
+    constexpr quint32 kControlL = 0xffe3, kAltL = 0xffe9, kDelete = 0xffff;
+    for (const quint32 keysym : {kControlL, kAltL, kDelete})
+        m_client->sendKey(keysym, true);
+    for (const quint32 keysym : {kDelete, kAltL, kControlL})
+        m_client->sendKey(keysym, false);
 }
 
 QPoint VncWidget::toRemote(const QPointF &pos) const
@@ -167,6 +196,14 @@ void VncWidget::mouseReleaseEvent(QMouseEvent *event)
 
 void VncWidget::mouseMoveEvent(QMouseEvent *event)
 {
+    if (!m_scaleToFit && m_client && !m_client->framebuffer().isNull()) {
+        // Before the pointer is sent: its position is read against the view
+        // as it is about to be drawn.
+        m_lastMousePos = event->position();
+        const QSize fb = m_client->framebuffer().size();
+        if (fb.width() > width() || fb.height() > height())
+            update();
+    }
     sendPointer(event->position(), event->buttons());
 }
 
@@ -268,6 +305,11 @@ bool VncWidget::event(QEvent *event)
     // Without this the window's own shortcuts (Ctrl+W, Ctrl+T, ...) would
     // be taken before the key ever reached keyPressEvent().
     if (event->type() == QEvent::ShortcutOverride && m_client) {
+        // All but Full Screen's key (F11): with that one taken too there
+        // would be no key left to come back from a full-screen desktop.
+        const QKeySequence fullScreen = ShortcutManager::instance().sequence(QStringLiteral("view.fullScreen"));
+        if (!fullScreen.isEmpty() && fullScreen == QKeySequence(static_cast<QKeyEvent *>(event)->keyCombination()))
+            return QWidget::event(event);
         event->accept();
         return true;
     }

@@ -1,3 +1,3 @@
-commit=f4dc4d58b48d346a8270183f89acf826d459b0ca
-date=Tue Aug 25 11:56:39 2026 +0000
-tag=openssl-3.5.8
+commit=e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39
+date=Tue Dec 1 14:08:34 2026 +0000
+tag=openssl-4.1.1

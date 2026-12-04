@@ -86,7 +86,7 @@ static int mk_wcwidth(char32_t ucs)
 }
 #endif
 
-int konsole_wcwidth(wchar_t ucs)
+int konsole_wcwidth(char32_t ucs)
 {
 #ifdef HAVE_UTF8PROC
     utf8proc_category_t cat = utf8proc_category( ucs );
@@ -104,7 +104,7 @@ int konsole_wcwidth(wchar_t ucs)
 }
 
 // single byte char: +1, multi byte char: +2
-int string_width( const std::wstring & wstr )
+int string_width( const std::u32string & wstr )
 {
     int w = 0;
     for ( size_t i = 0; i < wstr.length(); ++i ) {

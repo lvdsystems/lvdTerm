@@ -18,6 +18,8 @@
 #include "SshSettingsWidget.h"
 #include "RdpSettingsWidget.h"
 #include "VncSettingsWidget.h"
+#include "core/AppSettings.h"
+#include "terminal/ColorSchemes.h"
 #include "terminal/KeyboardProfiles.h"
 
 namespace
@@ -84,6 +86,8 @@ ConnectionEditDialog::ConnectionEditDialog(QWidget *parent, const QString &defau
     , m_autoReconnectCheck(new QCheckBox(QStringLiteral("Reconnect automatically if the connection drops"), this))
     , m_keyboardProfileCombo(new QComboBox(this))
     , m_viewerCombo(new QComboBox(this))
+    , m_colorSchemeCombo(new QComboBox(this))
+    , m_fontSizeSpin(new QSpinBox(this))
     , m_logSessionCheck(new QCheckBox(QStringLiteral("Log session to file"), this))
     , m_logFilePathEdit(new QLineEdit(this))
     , m_logFileBrowseButton(new QPushButton(QStringLiteral("Browse..."), this))
@@ -127,7 +131,24 @@ ConnectionEditDialog::ConnectionEditDialog(QWidget *parent, const QString &defau
     m_viewerCombo->addItem(QStringLiteral("Terminal"), static_cast<int>(ConnectionProfile::Viewer::Terminal));
     m_viewerCombo->addItem(QStringLiteral("Hex"), static_cast<int>(ConnectionProfile::Viewer::Hex));
 
+    // This connection's own look - to tell a production host from the rest
+    // at a glance, say.
+    m_colorSchemeCombo->addItem(QStringLiteral("(Use Default)"), QString());
+    for (const QString &name : ColorSchemes::names())
+        m_colorSchemeCombo->addItem(name, name);
+    m_fontSizeSpin->setRange(AppSettings::kMinFontSize - 1, AppSettings::kMaxFontSize);
+    m_fontSizeSpin->setSpecialValueText(QStringLiteral("(Use Default)"));
+    m_fontSizeSpin->setSuffix(QStringLiteral(" pt"));
+    m_fontSizeSpin->setValue(m_fontSizeSpin->minimum());
+
     m_logFilePathEdit->setPlaceholderText(QStringLiteral("where to write the log file"));
+    m_logFilePathEdit->setToolTip(QStringLiteral("The name may contain %D (date), %T (time), %H (host or port) and %N (this connection's name),\n"
+                                                 "for instance logs/%N_%D_%T.log - a new file for each session."));
+    m_logMaxSizeSpin = new QSpinBox(this);
+    m_logMaxSizeSpin->setRange(0, 100000);
+    m_logMaxSizeSpin->setSpecialValueText(QStringLiteral("(No Limit)"));
+    m_logMaxSizeSpin->setSuffix(QStringLiteral(" MB"));
+    m_logMaxSizeSpin->setToolTip(QStringLiteral("Past this size the log is moved to \"<file>.1\" and a new one is started; the last five are kept"));
     connect(m_logFileBrowseButton, &QPushButton::clicked, this, &ConnectionEditDialog::browseLogFilePath);
     // Timestamps only make sense while logging is actually enabled -
     // greyed out (not hidden) so its own checked state stays visible/
@@ -137,6 +158,7 @@ ConnectionEditDialog::ConnectionEditDialog(QWidget *parent, const QString &defau
         m_logFilePathEdit->setEnabled(on);
         m_logFileBrowseButton->setEnabled(on);
         m_logTimestampCheck->setEnabled(on);
+        m_logMaxSizeSpin->setEnabled(on);
     };
     connect(m_logSessionCheck, &QCheckBox::toggled, this, updateLogFieldsEnabled);
     updateLogFieldsEnabled();
@@ -187,8 +209,11 @@ ConnectionEditDialog::ConnectionEditDialog(QWidget *parent, const QString &defau
     bottomForm->addRow(QString(), m_autoReconnectCheck);
     bottomForm->addRow(QStringLiteral("Keyboard:"), m_keyboardProfileCombo);
     bottomForm->addRow(QStringLiteral("Viewer:"), m_viewerCombo);
+    bottomForm->addRow(QStringLiteral("Color scheme:"), m_colorSchemeCombo);
+    bottomForm->addRow(QStringLiteral("Font size:"), m_fontSizeSpin);
     bottomForm->addRow(QString(), m_logSessionCheck);
     bottomForm->addRow(QStringLiteral("Log file:"), logFileRow);
+    bottomForm->addRow(QStringLiteral("New log file every:"), m_logMaxSizeSpin);
     bottomForm->addRow(QString(), m_logTimestampCheck);
 
 #ifdef _WIN32
@@ -220,8 +245,8 @@ ConnectionEditDialog::ConnectionEditDialog(QWidget *parent, const QString &defau
     // chain; Tab only stops in the one that is showing.
     QList<QWidget *> chain{m_nameEdit, m_folderCombo, m_typeCombo};
     chain += focusChainOf(m_typeStack);
-    chain += QList<QWidget *>{m_autoReconnectCheck, m_keyboardProfileCombo, m_viewerCombo,
-                              m_logSessionCheck,    m_logFilePathEdit,     m_logFileBrowseButton, m_logTimestampCheck};
+    chain += QList<QWidget *>{m_autoReconnectCheck, m_keyboardProfileCombo, m_viewerCombo, m_colorSchemeCombo, m_fontSizeSpin,
+                              m_logSessionCheck,    m_logFilePathEdit,     m_logFileBrowseButton, m_logMaxSizeSpin, m_logTimestampCheck};
     for (QAbstractButton *button : buttons->buttons())
         chain.append(button);
     setTabChain(chain);
@@ -289,9 +314,12 @@ void ConnectionEditDialog::setProfile(const ConnectionProfile &profile)
     m_autoReconnectCheck->setChecked(profile.autoReconnect);
     m_keyboardProfileCombo->setCurrentIndex(qMax(0, m_keyboardProfileCombo->findData(profile.keyboardProfile)));
     m_viewerCombo->setCurrentIndex(qMax(0, m_viewerCombo->findData(static_cast<int>(profile.viewer))));
+    m_colorSchemeCombo->setCurrentIndex(qMax(0, m_colorSchemeCombo->findData(profile.colorScheme)));
+    m_fontSizeSpin->setValue(profile.fontSize > 0 ? profile.fontSize : m_fontSizeSpin->minimum());
     m_logSessionCheck->setChecked(profile.logSessionToFile);
     m_logFilePathEdit->setText(profile.logFilePath);
     m_logTimestampCheck->setChecked(profile.logIncludeTimestamps);
+    m_logMaxSizeSpin->setValue(profile.logMaxSizeMb);
 
     m_typeCombo->setCurrentIndex(typeToIndex(profile.type));
     updateTypeStack();
@@ -337,9 +365,12 @@ ConnectionProfile ConnectionEditDialog::profile() const
     p.autoReconnect = m_autoReconnectCheck->isChecked();
     p.keyboardProfile = m_keyboardProfileCombo->currentData().toString();
     p.viewer = static_cast<ConnectionProfile::Viewer>(m_viewerCombo->currentData().toInt());
+    p.colorScheme = m_colorSchemeCombo->currentData().toString();
+    p.fontSize = m_fontSizeSpin->value() > m_fontSizeSpin->minimum() ? m_fontSizeSpin->value() : 0;
     p.logSessionToFile = m_logSessionCheck->isChecked();
     p.logFilePath = m_logFilePathEdit->text().trimmed();
     p.logIncludeTimestamps = m_logTimestampCheck->isChecked();
+    p.logMaxSizeMb = m_logMaxSizeSpin->value();
 
     switch (p.type) {
     case ConnectionProfile::Type::Serial:

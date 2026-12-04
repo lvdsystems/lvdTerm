@@ -4,6 +4,7 @@
 #include <QMetaObject>
 
 #include "core/ThreadReaper.h"
+#include "transports/ssh/SshConnectHelper.h"
 #include "ui/PromptParent.h"
 
 SftpSession::SftpSession(SshConnectionSettings settings, QObject *parent)
@@ -23,6 +24,14 @@ SftpSession::SftpSession(SshConnectionSettings settings, QObject *parent)
     connect(m_client, &SftpClient::transferStarted, this, &SftpSession::transferStarted);
     connect(m_client, &SftpClient::transferProgress, this, &SftpSession::transferProgress);
     connect(m_client, &SftpClient::transferFinished, this, &SftpSession::transferFinished);
+
+    // One of these two ends every upload or download asked for.
+    auto transferDone = [this](const QString &operation) {
+        if ((operation == QStringLiteral("upload") || operation == QStringLiteral("download")) && m_pendingTransfers > 0)
+            --m_pendingTransfers;
+    };
+    connect(m_client, &SftpClient::operationFailed, this, transferDone);
+    connect(m_client, &SftpClient::operationSucceeded, this, transferDone);
 
     m_thread->start();
 }
@@ -56,21 +65,25 @@ void SftpSession::listDirectory(const QString &path)
 
 void SftpSession::downloadFile(const QString &remotePath, const QString &localPath)
 {
+    ++m_pendingTransfers;
     QMetaObject::invokeMethod(m_client, "downloadFile", Qt::QueuedConnection, Q_ARG(QString, remotePath), Q_ARG(QString, localPath));
 }
 
 void SftpSession::uploadFile(const QString &localPath, const QString &remotePath)
 {
+    ++m_pendingTransfers;
     QMetaObject::invokeMethod(m_client, "uploadFile", Qt::QueuedConnection, Q_ARG(QString, localPath), Q_ARG(QString, remotePath));
 }
 
 void SftpSession::downloadDirectory(const QString &remotePath, const QString &localPath)
 {
+    ++m_pendingTransfers;
     QMetaObject::invokeMethod(m_client, "downloadDirectory", Qt::QueuedConnection, Q_ARG(QString, remotePath), Q_ARG(QString, localPath));
 }
 
 void SftpSession::uploadDirectory(const QString &localPath, const QString &remotePath)
 {
+    ++m_pendingTransfers;
     QMetaObject::invokeMethod(m_client, "uploadDirectory", Qt::QueuedConnection, Q_ARG(QString, localPath), Q_ARG(QString, remotePath));
 }
 
@@ -97,6 +110,26 @@ void SftpSession::removeDirectory(const QString &path)
 void SftpSession::renameEntry(const QString &oldPath, const QString &newPath)
 {
     QMetaObject::invokeMethod(m_client, "renameEntry", Qt::QueuedConnection, Q_ARG(QString, oldPath), Q_ARG(QString, newPath));
+}
+
+void SftpSession::setPermissions(const QString &path, int mode)
+{
+    QMetaObject::invokeMethod(m_client, "setPermissions", Qt::QueuedConnection, Q_ARG(QString, path), Q_ARG(int, mode));
+}
+
+void SftpSession::cancelTransfers()
+{
+    // Directly: the worker is busy inside the transfer and would not get to
+    // a queued call. The queued one runs after everything already waiting,
+    // each of which finds the flag still set.
+    m_client->requestCancel();
+    QMetaObject::invokeMethod(m_client, "clearCancel", Qt::QueuedConnection);
+}
+
+SshKeyboardAnswers SftpSession::answerKeyboardInteractive(const QString &title, const QString &instruction, const QStringList &questions,
+                                                          const QList<bool> &echo)
+{
+    return SshConnectHelper::askKeyboardInteractive(promptParent(), QStringLiteral("%1 (file transfer)").arg(title), instruction, questions, echo);
 }
 
 bool SftpSession::confirmHostKey(const QString &message)

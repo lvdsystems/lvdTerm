@@ -20,6 +20,11 @@ public:
     // Bound to a new client after each reconnect (the old one is dropped).
     void setClient(RdpClient *client);
 
+    // See VncWidget: fit the pane (default), or actual size.
+    void setScaleToFit(bool fit);
+    bool scaleToFit() const { return m_scaleToFit; }
+    void sendCtrlAltDel();
+
     QSize minimumSizeHint() const override { return QSize(80, 60); }
 
 signals:
@@ -50,5 +55,7 @@ private:
 
     QPointer<RdpClient> m_client;
     QString m_fromRemote; // the last clipboard text that came from the remote side
+    bool m_scaleToFit = true;
+    QPointF m_lastMousePos; // what an actual-size view slides by
     QHash<int, HeldKey> m_heldKeys; // Qt key code -> scancode sent on press, so release matches
 };

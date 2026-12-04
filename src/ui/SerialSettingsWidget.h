@@ -4,6 +4,7 @@
 
 #include "transports/serial/SerialPortSettings.h"
 
+class QCheckBox;
 class QComboBox;
 
 // The COM-port-picker form used by both SerialConnectDialog (quick,
@@ -28,4 +29,8 @@ private:
     QComboBox *m_parityCombo = nullptr;
     QComboBox *m_stopBitsCombo = nullptr;
     QComboBox *m_flowControlCombo = nullptr;
+    QComboBox *m_lineEndingCombo = nullptr;
+    QCheckBox *m_localEchoCheck = nullptr;
+    QCheckBox *m_dtrCheck = nullptr;
+    QCheckBox *m_rtsCheck = nullptr;
 };

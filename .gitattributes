@@ -1,0 +1,6 @@
+# Files used on Linux must keep LF line endings even in a Windows checkout
+# (core.autocrlf=true): a CRLF .desktop file reads as Icon=lvdterm<CR>, and
+# linuxdeploy then finds no icon and refuses to build the AppImage (a .deb
+# would install the broken file too).
+packaging/linux/** text eol=lf
+*.sh text eol=lf

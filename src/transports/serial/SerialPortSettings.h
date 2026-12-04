@@ -15,4 +15,21 @@ struct SerialPortSettings
     QSerialPort::Parity parity = QSerialPort::NoParity;
     QSerialPort::StopBits stopBits = QSerialPort::OneStop;
     QSerialPort::FlowControl flowControl = QSerialPort::NoFlowControl;
+
+    // What the Enter key sends. Most devices take a carriage return; some
+    // want a line feed, or both.
+    enum class LineEnding
+    {
+        Cr,
+        Lf,
+        CrLf,
+    };
+    LineEnding lineEnding = LineEnding::Cr;
+    // Show what is typed, for devices that don't echo it back.
+    bool localEcho = false;
+    // The modem control lines right after the port is opened (they can be
+    // changed from the pane menu afterwards). RTS is the driver's business
+    // with RTS/CTS flow control.
+    bool dtr = true;
+    bool rts = true;
 };

@@ -20,6 +20,13 @@ public:
     // Bound to a new client after each reconnect (the old one is dropped).
     void setClient(VncClient *client);
 
+    // Fit (default): the desktop is scaled to the pane. Off: one remote pixel
+    // per screen pixel; a desktop bigger than the pane then slides under the
+    // mouse, so every part of it can be reached.
+    void setScaleToFit(bool fit);
+    bool scaleToFit() const { return m_scaleToFit; }
+    void sendCtrlAltDel();
+
     QSize minimumSizeHint() const override { return QSize(80, 60); }
 
 signals:
@@ -48,4 +55,6 @@ private:
     QPointer<VncClient> m_client;
     QHash<int, quint32> m_pressedKeys; // Qt key code -> keysym sent on press, so release matches
     QString m_lastSentClipboard;
+    bool m_scaleToFit = true;
+    QPointF m_lastMousePos; // what an actual-size view slides by
 };

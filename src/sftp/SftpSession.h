@@ -31,10 +31,22 @@ public:
     void removeFile(const QString &path);
     void removeDirectory(const QString &path);
     void renameEntry(const QString &oldPath, const QString &newPath);
+    void setPermissions(const QString &path, int mode);
+
+    // Stops the transfer under way and drops the ones waiting behind it;
+    // each reports operationFailed(..., "Cancelled").
+    void cancelTransfers();
+    // Uploads and downloads asked for and not yet finished: the one under
+    // way and those waiting (a folder counts as one).
+    int pendingTransfers() const { return m_pendingTransfers; }
 
     // Called by SftpClient (on its worker thread) via a blocking queued
     // invocation - see SshConnectHelper::handshakeAndVerifyHostKey().
     Q_INVOKABLE bool confirmHostKey(const QString &message);
+    // Likewise, for the server's keyboard-interactive questions - see
+    // SshConnectHelper::authenticate().
+    Q_INVOKABLE SshKeyboardAnswers answerKeyboardInteractive(const QString &title, const QString &instruction, const QStringList &questions,
+                                                             const QList<bool> &echo);
 
 signals:
     void connected(const QString &homePath);
@@ -55,4 +67,5 @@ private:
     // blocking this destructor until it finishes - see ~SftpSession().
     QThread *m_thread = nullptr;
     SftpClient *m_client = nullptr;
+    int m_pendingTransfers = 0;
 };

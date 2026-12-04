@@ -1,7 +1,10 @@
 #include "ConnectionTreeDock.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QFileDialog>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QMenu>
@@ -11,17 +14,15 @@
 #include <QShortcut>
 #include <QStyle>
 #include <QToolBar>
-#include <QTreeWidget>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include "ConnectionEditDialog.h"
+#include "ProfileTreeWidget.h"
 #include "core/ProfileStore.h"
 
 namespace
 {
-constexpr int kKindRole = Qt::UserRole;
-constexpr int kPayloadRole = Qt::UserRole + 1; // folder path, or connection id string
-
 // A filled accent circle with a white "+" - drawn here (rather than a
 // theme icon, which varies by platform/icon theme and is missing on
 // others) at 1x and 2x so it stays crisp on HiDPI screens.
@@ -54,14 +55,14 @@ QIcon makePlusIcon()
 ConnectionTreeDock::ConnectionTreeDock(ProfileStore *store, QWidget *parent)
     : QDockWidget(QStringLiteral("Saved Connections"), parent)
     , m_store(store)
-    , m_tree(new QTreeWidget(this))
+    , m_tree(new ProfileTreeWidget(store, this))
+    , m_filter(new QLineEdit(this))
 {
     setObjectName(QStringLiteral("ConnectionTreeDock"));
 
-    m_tree->setHeaderHidden(true);
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_tree, &QTreeWidget::customContextMenuRequested, this, &ConnectionTreeDock::onContextMenuRequested);
-    connect(m_tree, &QTreeWidget::itemActivated, this, &ConnectionTreeDock::onItemActivated);
+    connect(m_tree, &ProfileTreeWidget::profileActivated, this, &ConnectionTreeDock::connectionActivated);
 
     // Delete key on the selected connection or folder - the same
     // deleteItem()/deleteFolder() the right-click menu uses, so it asks
@@ -72,7 +73,7 @@ ConnectionTreeDock::ConnectionTreeDock(ProfileStore *store, QWidget *parent)
         QTreeWidgetItem *item = m_tree->currentItem();
         if (!item)
             return;
-        if (kindOf(item) == FolderKind)
+        if (m_tree->kindOf(item) == ProfileTreeWidget::FolderKind)
             deleteFolder(item);
         else
             deleteItem(item);
@@ -84,113 +85,114 @@ ConnectionTreeDock::ConnectionTreeDock(ProfileStore *store, QWidget *parent)
     QAction *newAction = toolbar->addAction(makePlusIcon(), QStringLiteral("New Connection..."));
     connect(newAction, &QAction::triggered, this, &ConnectionTreeDock::newConnection);
 
+    // Import / export: rarely used, so behind one "More" button.
+    auto *moreMenu = new QMenu(this);
+    connect(moreMenu->addAction(QStringLiteral("New Folder...")), &QAction::triggered, this, [this] { newFolder(m_tree->currentItem()); });
+    moreMenu->addSeparator();
+    connect(moreMenu->addAction(QStringLiteral("Import Connections...")), &QAction::triggered, this, &ConnectionTreeDock::importConnections);
+    connect(moreMenu->addAction(QStringLiteral("Export Connections...")), &QAction::triggered, this, &ConnectionTreeDock::exportConnections);
+    auto *moreButton = new QToolButton(toolbar);
+    moreButton->setText(QStringLiteral("More"));
+    moreButton->setToolTip(QStringLiteral("New folder, import and export"));
+    moreButton->setPopupMode(QToolButton::InstantPopup);
+    moreButton->setMenu(moreMenu);
+    toolbar->addWidget(moreButton);
+
+    // Typing here narrows the tree to the connections that match every
+    // word (name, folder, host, user or type). Down moves into the tree,
+    // Enter opens the selected connection, Esc clears.
+    m_filter->setPlaceholderText(QStringLiteral("Filter"));
+    m_filter->setClearButtonEnabled(true);
+    m_filter->setMinimumWidth(0);
+    m_filter->installEventFilter(this);
+    connect(m_filter, &QLineEdit::textChanged, m_tree, &ProfileTreeWidget::setFilter);
+
     auto *container = new QWidget(this);
     auto *layout = new QVBoxLayout(container);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     layout->addWidget(toolbar);
+    layout->addWidget(m_filter);
     layout->addWidget(m_tree);
     setWidget(container);
-
-    // The list's natural minimum (room for both scroll bars) would stop
-    // the dock well before a thin strip; the toolbar already overflows.
-    m_tree->setMinimumSize(0, 36);
-
-    connect(m_store, &ProfileStore::changed, this, &ConnectionTreeDock::rebuildTree);
-    rebuildTree();
 }
 
-ConnectionTreeDock::Kind ConnectionTreeDock::kindOf(QTreeWidgetItem *item) const
+bool ConnectionTreeDock::eventFilter(QObject *watched, QEvent *event)
 {
-    return static_cast<Kind>(item->data(0, kKindRole).toInt());
-}
-
-QUuid ConnectionTreeDock::connectionIdOf(QTreeWidgetItem *item) const
-{
-    return QUuid(item->data(0, kPayloadRole).toString());
-}
-
-QString ConnectionTreeDock::folderPathOf(QTreeWidgetItem *item) const
-{
-    if (!item)
-        return QString();
-    if (kindOf(item) == FolderKind)
-        return item->data(0, kPayloadRole).toString();
-    // A connection item: new siblings belong in the same folder as it.
-    QTreeWidgetItem *parent = item->parent();
-    return parent ? parent->data(0, kPayloadRole).toString() : QString();
-}
-
-QTreeWidgetItem *ConnectionTreeDock::ensureFolderItem(const QString &path, QHash<QString, QTreeWidgetItem *> &folderItems)
-{
-    if (path.isEmpty())
-        return nullptr; // tree root
-
-    if (auto it = folderItems.constFind(path); it != folderItems.constEnd())
-        return it.value();
-
-    const int lastSlash = path.lastIndexOf(QLatin1Char('/'));
-    const QString parentPath = lastSlash >= 0 ? path.left(lastSlash) : QString();
-    const QString name = lastSlash >= 0 ? path.mid(lastSlash + 1) : path;
-
-    QTreeWidgetItem *parentItem = ensureFolderItem(parentPath, folderItems);
-    auto *item = new QTreeWidgetItem();
-    item->setText(0, name);
-    item->setIcon(0, QApplication::style()->standardIcon(QStyle::SP_DirIcon));
-    item->setData(0, kKindRole, FolderKind);
-    item->setData(0, kPayloadRole, path);
-
-    if (parentItem)
-        parentItem->addChild(item);
-    else
-        m_tree->addTopLevelItem(item);
-
-    folderItems.insert(path, item);
-    return item;
-}
-
-void ConnectionTreeDock::rebuildTree()
-{
-    m_tree->clear();
-    QHash<QString, QTreeWidgetItem *> folderItems;
-
-    // Explicitly-created empty folders first (see ProfileStore::
-    // emptyFolders()) - ensureFolderItem() dedups by path, so a folder
-    // that's both explicitly created *and* has real connections in it
-    // still only gets one tree node, whichever loop reaches it first.
-    for (const QString &folder : m_store->emptyFolders())
-        ensureFolderItem(folder, folderItems);
-
-    for (const ConnectionProfile &p : m_store->profiles()) {
-        QTreeWidgetItem *parentItem = ensureFolderItem(p.folder, folderItems);
-
-        auto *item = new QTreeWidgetItem();
-        item->setText(0, p.name.isEmpty() ? QStringLiteral("(unnamed)") : p.name);
-        item->setIcon(0, QApplication::style()->standardIcon(QStyle::SP_ComputerIcon));
-        item->setData(0, kKindRole, ConnectionKind);
-        item->setData(0, kPayloadRole, p.id.toString());
-
-        if (parentItem)
-            parentItem->addChild(item);
-        else
-            m_tree->addTopLevelItem(item);
-    }
-
-    m_tree->expandAll();
-    m_tree->sortItems(0, Qt::AscendingOrder);
-}
-
-void ConnectionTreeDock::onItemActivated(QTreeWidgetItem *item)
-{
-    if (kindOf(item) != ConnectionKind)
-        return;
-
-    for (const ConnectionProfile &p : m_store->profiles()) {
-        if (p.id == connectionIdOf(item)) {
-            emit connectionActivated(p);
-            return;
+    if (watched == m_filter && event->type() == QEvent::KeyPress) {
+        switch (static_cast<QKeyEvent *>(event)->key()) {
+        case Qt::Key_Down:
+            m_tree->moveSelection(1);
+            return true;
+        case Qt::Key_Up:
+            m_tree->moveSelection(-1);
+            return true;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+            m_tree->activateCurrent();
+            return true;
+        case Qt::Key_Escape:
+            if (!m_filter->text().isEmpty()) {
+                m_filter->clear();
+                return true;
+            }
+            break;
+        default:
+            break;
         }
     }
+    return QDockWidget::eventFilter(watched, event);
+}
+
+void ConnectionTreeDock::importConnections()
+{
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Import Connections"), QString(),
+                                                      QStringLiteral("lvdterm connections (*.json);;All files (*)"));
+    if (path.isEmpty())
+        return;
+    int skipped = 0;
+    QString error;
+    const int added = m_store->importFromFile(path, &skipped, &error);
+    if (added < 0) {
+        QMessageBox::warning(this, QStringLiteral("Import Connections"), QStringLiteral("Could not import \"%1\":\n%2").arg(path, error));
+        return;
+    }
+    QString message = added == 1 ? QStringLiteral("1 connection imported.") : QStringLiteral("%1 connections imported.").arg(added);
+    if (skipped > 0)
+        message += QStringLiteral("\n%1 already here, left as they are.").arg(skipped);
+    QMessageBox::information(this, QStringLiteral("Import Connections"), message);
+}
+
+void ConnectionTreeDock::exportConnections()
+{
+    if (m_store->profiles().isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("Export Connections"), QStringLiteral("There are no saved connections to export."));
+        return;
+    }
+
+    QFileDialog dialog(this, QStringLiteral("Export Connections"), QStringLiteral("lvdterm-connections.json"),
+                       QStringLiteral("lvdterm connections (*.json)"));
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setDefaultSuffix(QStringLiteral("json"));
+    if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty())
+        return;
+    const QString path = dialog.selectedFiles().constFirst();
+
+    // Passwords stay out unless asked for, and asking says what it means.
+    QMessageBox question(QMessageBox::Question, QStringLiteral("Export Connections"),
+                         QStringLiteral("Export %1 connection(s) to \"%2\"?").arg(m_store->profiles().size()).arg(path),
+                         QMessageBox::Ok | QMessageBox::Cancel, this);
+    auto *withPasswords = new QCheckBox(QStringLiteral("Include saved passwords, as readable text"), &question);
+    withPasswords->setToolTip(QStringLiteral("Anyone who can read the file can read the passwords. Without this, the passwords are left out\n"
+                                             "and are asked for again where the file is imported."));
+    question.setCheckBox(withPasswords);
+    question.setDefaultButton(QMessageBox::Ok);
+    if (question.exec() != QMessageBox::Ok)
+        return;
+
+    QString error;
+    if (!m_store->exportToFile(path, withPasswords->isChecked(), &error))
+        QMessageBox::warning(this, QStringLiteral("Export Connections"), QStringLiteral("Could not write \"%1\":\n%2").arg(path, error));
 }
 
 void ConnectionTreeDock::onContextMenuRequested(const QPoint &pos)
@@ -206,11 +208,11 @@ void ConnectionTreeDock::onContextMenuRequested(const QPoint &pos)
     QAction *duplicateAction = nullptr;
     QAction *deleteAction = nullptr;
 
-    if (item && kindOf(item) == FolderKind) {
+    if (item && m_tree->kindOf(item) == ProfileTreeWidget::FolderKind) {
         renameAction = menu.addAction(QStringLiteral("Rename Folder..."));
         menu.addSeparator();
         deleteFolderAction = menu.addAction(QStringLiteral("Delete Folder..."));
-    } else if (item && kindOf(item) == ConnectionKind) {
+    } else if (item && m_tree->kindOf(item) == ProfileTreeWidget::ConnectionKind) {
         editAction = menu.addAction(QStringLiteral("Edit..."));
         duplicateAction = menu.addAction(QStringLiteral("Duplicate"));
         menu.addSeparator();
@@ -222,7 +224,7 @@ void ConnectionTreeDock::onContextMenuRequested(const QPoint &pos)
         return;
 
     if (chosen == newAction) {
-        ConnectionEditDialog dialog(this, folderPathOf(item), m_store->allFolders());
+        ConnectionEditDialog dialog(this, m_tree->folderPathOf(item), m_store->allFolders());
         if (dialog.exec() == QDialog::Accepted)
             m_store->addProfile(dialog.profile());
     } else if (chosen == newFolderAction) {
@@ -242,18 +244,18 @@ void ConnectionTreeDock::onContextMenuRequested(const QPoint &pos)
 
 void ConnectionTreeDock::newConnection()
 {
-    ConnectionEditDialog dialog(this, folderPathOf(m_tree->currentItem()), m_store->allFolders());
+    ConnectionEditDialog dialog(this, m_tree->folderPathOf(m_tree->currentItem()), m_store->allFolders());
     if (dialog.exec() == QDialog::Accepted)
         m_store->addProfile(dialog.profile());
 }
 
 void ConnectionTreeDock::editItem(QTreeWidgetItem *item)
 {
-    if (!item || kindOf(item) != ConnectionKind)
+    if (!item || m_tree->kindOf(item) != ProfileTreeWidget::ConnectionKind)
         return;
 
     for (const ConnectionProfile &p : m_store->profiles()) {
-        if (p.id == connectionIdOf(item)) {
+        if (p.id == m_tree->connectionIdOf(item)) {
             ConnectionEditDialog dialog(this, QString(), m_store->allFolders());
             dialog.setProfile(p);
             if (dialog.exec() == QDialog::Accepted)
@@ -265,11 +267,11 @@ void ConnectionTreeDock::editItem(QTreeWidgetItem *item)
 
 void ConnectionTreeDock::duplicateItem(QTreeWidgetItem *item)
 {
-    if (!item || kindOf(item) != ConnectionKind)
+    if (!item || m_tree->kindOf(item) != ProfileTreeWidget::ConnectionKind)
         return;
 
     for (const ConnectionProfile &p : m_store->profiles()) {
-        if (p.id == connectionIdOf(item)) {
+        if (p.id == m_tree->connectionIdOf(item)) {
             ConnectionProfile copy = p;
             copy.id = QUuid::createUuid();
             copy.name = QStringLiteral("%1 (copy)").arg(p.name);
@@ -281,10 +283,10 @@ void ConnectionTreeDock::duplicateItem(QTreeWidgetItem *item)
 
 void ConnectionTreeDock::deleteItem(QTreeWidgetItem *item)
 {
-    if (!item || kindOf(item) != ConnectionKind)
+    if (!item || m_tree->kindOf(item) != ProfileTreeWidget::ConnectionKind)
         return;
 
-    const QUuid id = connectionIdOf(item);
+    const QUuid id = m_tree->connectionIdOf(item);
     const auto reply = QMessageBox::question(this, QStringLiteral("Delete Connection"),
                                               QStringLiteral("Delete \"%1\"?").arg(item->text(0)));
     if (reply == QMessageBox::Yes)
@@ -293,10 +295,10 @@ void ConnectionTreeDock::deleteItem(QTreeWidgetItem *item)
 
 void ConnectionTreeDock::renameFolderItem(QTreeWidgetItem *item)
 {
-    if (!item || kindOf(item) != FolderKind)
+    if (!item || m_tree->kindOf(item) != ProfileTreeWidget::FolderKind)
         return;
 
-    const QString oldPath = item->data(0, kPayloadRole).toString();
+    const QString oldPath = m_tree->folderPathOf(item);
     bool ok = false;
     const QString newName = QInputDialog::getText(this, QStringLiteral("Rename Folder"), QStringLiteral("Folder name:"),
                                                     QLineEdit::Normal, item->text(0), &ok);
@@ -320,9 +322,9 @@ void ConnectionTreeDock::newFolder(QTreeWidgetItem *item)
 
     // Nests under `item` when it's a folder (or a folder's own current
     // folder when it's a connection) - same "where does a new thing
-    // under this selection belong" logic folderPathOf() already provides
+    // under this selection belong" logic m_tree->folderPathOf() already provides
     // for New Connection.
-    const QString parentPath = folderPathOf(item);
+    const QString parentPath = m_tree->folderPathOf(item);
     const QString path = parentPath.isEmpty() ? name : parentPath + QLatin1Char('/') + name;
     m_store->addEmptyFolder(path);
 }
@@ -339,10 +341,10 @@ int ConnectionTreeDock::countConnectionsUnder(const QString &folderPath) const
 
 void ConnectionTreeDock::deleteFolder(QTreeWidgetItem *item)
 {
-    if (!item || kindOf(item) != FolderKind)
+    if (!item || m_tree->kindOf(item) != ProfileTreeWidget::FolderKind)
         return;
 
-    const QString path = item->data(0, kPayloadRole).toString();
+    const QString path = m_tree->folderPathOf(item);
     const int count = countConnectionsUnder(path);
     const QString message = count > 0
         ? QStringLiteral("Delete folder \"%1\" and all %2 connection(s) inside it (including subfolders)? This cannot be undone.")

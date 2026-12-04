@@ -15,7 +15,7 @@ TerminalSession::TerminalSession(QObject *parent)
     , m_emulation(new Vt102Emulation())
 {
     m_emulation->setParent(this);
-    m_emulation->setHistory(HistoryTypeBuffer(5000));
+    m_emulation->setHistory(HistoryTypeBuffer(static_cast<unsigned int>(m_scrollbackLines)));
     m_emulation->setKeyBindings(QString()); // falls back to the built-in default translator
 
     connect(m_emulation, &Emulation::sendData, this, &TerminalSession::onEmulationSendData);
@@ -24,6 +24,14 @@ TerminalSession::TerminalSession(QObject *parent)
 }
 
 TerminalSession::~TerminalSession() = default;
+
+void TerminalSession::setScrollbackLines(int lines)
+{
+    if (lines < 1 || lines == m_scrollbackLines)
+        return;
+    m_scrollbackLines = lines;
+    m_emulation->setHistory(HistoryTypeBuffer(static_cast<unsigned int>(lines)));
+}
 
 void TerminalSession::setTransport(Transport *transport)
 {
@@ -50,7 +58,11 @@ void TerminalSession::attachView(TerminalDisplay *view)
     m_view = view;
 
     // Emulation <-> view wiring, mirroring upstream Session::addView().
-    connect(view, &TerminalDisplay::keyPressedSignal, m_emulation, &Emulation::sendKeyEvent);
+    connect(view, &TerminalDisplay::keyPressedSignal, this, [this](QKeyEvent *event, bool fromPaste) {
+        m_handlingKey = true; // what it sends is the user's input - see userInput()
+        m_emulation->sendKeyEvent(event, fromPaste);
+        m_handlingKey = false;
+    });
     connect(view, SIGNAL(mouseSignal(int, int, int, int)), m_emulation, SLOT(sendMouseEvent(int, int, int, int)));
     connect(view, SIGNAL(sendStringToEmu(const char *)), m_emulation, SLOT(sendString(const char *)));
 
@@ -86,8 +98,11 @@ void TerminalSession::onTransportReadyRead(const QByteArray &data)
 
 void TerminalSession::onEmulationSendData(const char *data, int len)
 {
+    const QByteArray bytes(data, len);
     if (m_transport)
-        m_transport->write(QByteArray(data, len));
+        m_transport->write(bytes);
+    if (m_handlingKey)
+        emit userInput(bytes);
 }
 
 void TerminalSession::onViewSizeChanged(int /*height*/, int /*width*/)

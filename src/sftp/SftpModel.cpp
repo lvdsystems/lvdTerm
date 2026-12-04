@@ -135,6 +135,7 @@ void SftpModel::applyDirectoryListing(const QString &path, const QVector<SftpEnt
             child->isDirectory = entry.isDirectory;
             child->size = entry.size;
             child->modifiedTime = entry.modifiedTime;
+            child->permissions = entry.permissions != 0 ? static_cast<int>(entry.permissions & 07777) : -1;
             child->parent = node;
             node->children.append(child);
             insertIntoCache(child);
@@ -312,6 +313,11 @@ QModelIndex SftpModel::indexForPath(const QString &path) const
 bool SftpModel::isDirectory(const QModelIndex &index) const
 {
     return nodeForIndex(index)->isDirectory;
+}
+
+int SftpModel::permissionsOf(const QModelIndex &index) const
+{
+    return nodeForIndex(index)->permissions;
 }
 
 qint64 SftpModel::sizeOf(const QModelIndex &index) const

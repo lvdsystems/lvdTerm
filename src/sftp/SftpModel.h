@@ -49,6 +49,7 @@ public:
     QModelIndex indexForPath(const QString &path) const;
     bool isDirectory(const QModelIndex &index) const;
     qint64 sizeOf(const QModelIndex &index) const;
+    int permissionsOf(const QModelIndex &index) const; // the 12 permission bits; -1 if the server didn't say
     QString nameOf(const QModelIndex &index) const;
     bool isLoaded(const QModelIndex &index) const;
 
@@ -69,6 +70,7 @@ private:
         bool isDirectory = false;
         qint64 size = 0;
         qint64 modifiedTime = 0; // seconds since epoch, 0 = unknown (see SftpEntry::modifiedTime)
+        int permissions = -1;    // see permissionsOf()
         Node *parent = nullptr;
         QVector<Node *> children;
         bool childrenLoaded = false;

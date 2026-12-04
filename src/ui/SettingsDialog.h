@@ -5,6 +5,7 @@
 class QColor;
 class QComboBox;
 class QFontComboBox;
+class QLabel;
 class QPushButton;
 class QSpinBox;
 
@@ -20,7 +21,6 @@ public:
 
 private:
     void applyTheme();
-    void applyTerminalAppearance();
     void applyKeyboardProfile();
     void applyPaneAppearance();
     void applyRightClickAction();
@@ -33,6 +33,9 @@ private:
     QComboBox *m_colorSchemeCombo = nullptr;
     QFontComboBox *m_fontCombo = nullptr;
     QSpinBox *m_fontSizeSpin = nullptr;
+    QLabel *m_fontNote = nullptr; // shown while the saved font is one that isn't installed
+    QComboBox *m_ligaturesCombo = nullptr;
+    QSpinBox *m_lineSpacingSpin = nullptr;
     QComboBox *m_keyboardProfileCombo = nullptr;
 
     QPushButton *m_activeColorButton = nullptr;
@@ -42,4 +45,8 @@ private:
     QComboBox *m_rightClickCombo = nullptr;
     QComboBox *m_copyOnSelectCombo = nullptr;
     QComboBox *m_tabActivityCombo = nullptr;
+    QComboBox *m_tabTitleCombo = nullptr;
+    QSpinBox *m_scrollbackSpin = nullptr;
+    QComboBox *m_confirmPasteCombo = nullptr;
+    QComboBox *m_bellCombo = nullptr;
 };

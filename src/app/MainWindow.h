@@ -25,6 +25,10 @@ class QSplitter;
 class Transport;
 class TerminalView;
 class ProfileStore;
+namespace CommandLine
+{
+struct Request;
+}
 class ConnectionTreeDock;
 class SftpDock;
 class SplitPicker;
@@ -40,6 +44,11 @@ public:
     // its side docks hidden and no session of its own to restore.
     explicit MainWindow(MainWindow *primary = nullptr);
     ~MainWindow() override;
+
+    // Opens, each in its own tab, what the command line asked for (see
+    // CommandLine.h); what it could not find or understand is told in one
+    // message box.
+    void openFromCommandLine(const CommandLine::Request &request);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -72,6 +81,8 @@ private:
     // changes one. `terminalOnly` commands are only enabled while a terminal
     // pane has keyboard focus, so their keys reach other widgets otherwise.
     void registerCommand(const QString &id, QAction *action, bool terminalOnly = false);
+    void goToTab(int index);         // index < 0: the last one
+    void focusNeighbourPane(Qt::ArrowType direction);
     void applyShortcuts();
     void rebuildCustomShortcuts(); // the user's "send text" shortcuts
     void setTerminalFocused(bool focused);
@@ -137,6 +148,23 @@ private:
     // Tab activity halo: output from `view` the user isn't looking at marks
     // it unseen; showing its tab (in the active window) clears that.
     void onViewOutput(TerminalView *view);
+    void onViewTitle(TerminalView *view, const QString &title); // the remote program set a window title
+    void onViewBell(TerminalView *view);
+    void zoomTerminal(int direction); // the focused terminal, see TerminalView::zoom()
+    void reconnectAll();              // every pane, in every tab, that has lost its connection
+    // "Send input to all panes": what is typed in one pane of the tab goes
+    // to its other terminal panes too. A property of the tab, kept on its
+    // panes (the tab's root widget changes as panes are split and closed).
+    bool tabBroadcasts(QWidget *root) const;
+    void setTabBroadcasts(QWidget *root, bool on);
+    void onViewInput(TerminalView *view, const QByteArray &data);
+    // The window over the whole screen with nothing but the current tab's
+    // panes: no menu bar, tab bar, docks or status bar.
+    void setFullScreenMode(bool on);
+    bool m_fullScreen = false;
+    bool m_maximizedBeforeFullScreen = false;
+    QByteArray m_stateBeforeFullScreen; // docks and tool bars, as saveState() gives them
+    QAction *m_fullScreenAction = nullptr;
     void markCurrentTabSeen();
     static QVector<TerminalView *> collectViews(QWidget *root);
 

@@ -1,5 +1,7 @@
 #include "SerialTransport.h"
 
+#include <QTimer>
+
 SerialTransport::SerialTransport(SerialPortSettings settings, QObject *parent)
     : Transport(parent)
     , m_settings(std::move(settings))
@@ -29,7 +31,53 @@ void SerialTransport::connectToHost()
         return;
     }
 
+    m_port->setDataTerminalReady(m_settings.dtr);
+    if (rtsIsOurs())
+        m_port->setRequestToSend(m_settings.rts);
+
     setState(State::Connected);
+}
+
+bool SerialTransport::dtr() const
+{
+    return m_port->isOpen() && m_port->isDataTerminalReady();
+}
+
+void SerialTransport::setDtr(bool on)
+{
+    if (m_port->isOpen())
+        m_port->setDataTerminalReady(on);
+}
+
+bool SerialTransport::rts() const
+{
+    return m_port->isOpen() && m_port->isRequestToSend();
+}
+
+void SerialTransport::setRts(bool on)
+{
+    if (m_port->isOpen() && rtsIsOurs())
+        m_port->setRequestToSend(on);
+}
+
+void SerialTransport::sendBreak()
+{
+    if (!m_port->isOpen())
+        return;
+    m_port->setBreakEnabled(true);
+    QTimer::singleShot(250, m_port, [port = m_port] {
+        if (port->isOpen())
+            port->setBreakEnabled(false);
+    });
+}
+
+QByteArray SerialTransport::outgoing(const QByteArray &data, SerialPortSettings::LineEnding lineEnding)
+{
+    if (lineEnding == SerialPortSettings::LineEnding::Cr || !data.contains('\r'))
+        return data;
+    QByteArray result = data;
+    result.replace('\r', lineEnding == SerialPortSettings::LineEnding::Lf ? QByteArray("\n") : QByteArray("\r\n"));
+    return result;
 }
 
 void SerialTransport::disconnectFromHost()
@@ -46,8 +94,15 @@ void SerialTransport::resize(int /*cols*/, int /*rows*/)
 
 void SerialTransport::write(const QByteArray &data)
 {
-    if (m_port->isOpen())
-        m_port->write(data);
+    if (!m_port->isOpen())
+        return;
+    m_port->write(outgoing(data, m_settings.lineEnding));
+    if (m_settings.localEcho) {
+        // As the device would echo it: Enter also goes to the next line.
+        QByteArray echo = data;
+        echo.replace('\r', QByteArray("\r\n"));
+        emit readyRead(echo);
+    }
 }
 
 void SerialTransport::onReadyRead()

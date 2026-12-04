@@ -45,6 +45,9 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     , m_colorSchemeCombo(new QComboBox(this))
     , m_fontCombo(new QFontComboBox(this))
     , m_fontSizeSpin(new QSpinBox(this))
+    , m_fontNote(new QLabel(this))
+    , m_ligaturesCombo(new QComboBox(this))
+    , m_lineSpacingSpin(new QSpinBox(this))
     , m_keyboardProfileCombo(new QComboBox(this))
     , m_activeColorButton(new QPushButton(this))
     , m_inactiveColorButton(new QPushButton(this))
@@ -53,6 +56,10 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     , m_rightClickCombo(new QComboBox(this))
     , m_copyOnSelectCombo(new QComboBox(this))
     , m_tabActivityCombo(new QComboBox(this))
+    , m_tabTitleCombo(new QComboBox(this))
+    , m_scrollbackSpin(new QSpinBox(this))
+    , m_confirmPasteCombo(new QComboBox(this))
+    , m_bellCombo(new QComboBox(this))
 {
     setWindowTitle(QStringLiteral("Settings"));
 
@@ -62,18 +69,56 @@ SettingsDialog::SettingsDialog(QWidget *parent)
 
     m_colorSchemeCombo->addItems(ColorSchemes::names());
     m_colorSchemeCombo->setCurrentText(AppSettings::instance().colorScheme());
-    connect(m_colorSchemeCombo, &QComboBox::currentTextChanged, this, &SettingsDialog::applyTerminalAppearance);
+    // Colour scheme, font family, size... each control saves only its own
+    // setting: saving them all together used to replace the font with
+    // whatever the font box showed whenever the colour scheme was changed.
+    connect(m_colorSchemeCombo, &QComboBox::currentTextChanged, this,
+            [](const QString &name) { AppSettings::instance().setColorScheme(name); });
 
     // ScalableFonts excludes legacy bitmap/raster fonts (e.g. Windows'
     // own "Terminal" font) - see AppSettings::terminalFont()'s comment on
     // why one of those caused a real, reported GUI lag.
     m_fontCombo->setFontFilters(QFontComboBox::MonospacedFonts | QFontComboBox::ScalableFonts);
     m_fontCombo->setCurrentFont(AppSettings::instance().terminalFont());
-    connect(m_fontCombo, &QFontComboBox::currentFontChanged, this, &SettingsDialog::applyTerminalAppearance);
+    // The saved font may be one this machine doesn't have (settings copied
+    // from another one, a font since removed). The box can only show an
+    // installed font, so say what is going on - and leave the saved name alone
+    // until the user actually picks another.
+    m_fontNote->setWordWrap(true);
+    const QString savedFamily = AppSettings::instance().terminalFontFamily();
+    if (m_fontCombo->findText(savedFamily, Qt::MatchFixedString) < 0) {
+        m_fontNote->setText(QStringLiteral("The saved font \"%1\" is not an installed fixed-width font; \"%2\" is used instead. "
+                                           "Pick a font here to replace it.")
+                                .arg(savedFamily, m_fontCombo->currentFont().family()));
+    } else {
+        m_fontNote->hide();
+    }
+    connect(m_fontCombo, &QFontComboBox::currentFontChanged, this, [this](const QFont &font) {
+        AppSettings::instance().setTerminalFontFamily(font.family());
+        m_fontNote->hide();
+    });
 
-    m_fontSizeSpin->setRange(6, 36);
+    m_fontSizeSpin->setRange(AppSettings::kMinFontSize, AppSettings::kMaxFontSize);
+    // zooming in a terminal (Ctrl+wheel, Ctrl++ / Ctrl+-) changes the same setting
+    connect(&AppSettings::instance(), &AppSettings::terminalAppearanceChanged, this, [this] {
+        const QSignalBlocker blocker(m_fontSizeSpin);
+        m_fontSizeSpin->setValue(AppSettings::instance().terminalFont().pointSize());
+    });
     m_fontSizeSpin->setValue(AppSettings::instance().terminalFont().pointSize());
-    connect(m_fontSizeSpin, &QSpinBox::valueChanged, this, &SettingsDialog::applyTerminalAppearance);
+    connect(m_fontSizeSpin, &QSpinBox::valueChanged, this, [](int size) { AppSettings::instance().setTerminalFontSize(size); });
+
+    m_ligaturesCombo->addItem(QStringLiteral("Disabled - every character as it is"), false);
+    m_ligaturesCombo->addItem(QStringLiteral("Enabled - the font may join characters (-> != >=)"), true);
+    m_ligaturesCombo->setCurrentIndex(AppSettings::instance().terminalLigatures() ? 1 : 0);
+    m_ligaturesCombo->setToolTip(QStringLiteral("Only fonts that have programming ligatures (Cascadia Code, Fira Code, JetBrains Mono...) are affected."));
+    connect(m_ligaturesCombo, &QComboBox::currentIndexChanged, this,
+            [this] { AppSettings::instance().setTerminalLigatures(m_ligaturesCombo->currentData().toBool()); });
+
+    m_lineSpacingSpin->setRange(0, AppSettings::kMaxLineSpacing);
+    m_lineSpacingSpin->setSuffix(QStringLiteral(" px"));
+    m_lineSpacingSpin->setValue(AppSettings::instance().terminalLineSpacing());
+    m_lineSpacingSpin->setToolTip(QStringLiteral("Extra space between the terminal's rows."));
+    connect(m_lineSpacingSpin, &QSpinBox::valueChanged, this, [](int pixels) { AppSettings::instance().setTerminalLineSpacing(pixels); });
 
     for (const QString &name : KeyboardProfiles::names())
         m_keyboardProfileCombo->addItem(prettyProfileName(name), name);
@@ -115,15 +160,58 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     connect(m_tabActivityCombo, &QComboBox::currentIndexChanged, this,
             [this] { AppSettings::instance().setTabActivityIndicator(m_tabActivityCombo->currentData().toBool()); });
 
+    m_tabTitleCombo->addItem(QStringLiteral("The connection's name"), false);
+    m_tabTitleCombo->addItem(QStringLiteral("The title set by the remote program"), true);
+    m_tabTitleCombo->setCurrentIndex(AppSettings::instance().tabTitleFromProgram() ? 1 : 0);
+    m_tabTitleCombo->setToolTip(QStringLiteral("A shell or program can set a window title (often user@host: directory).\n"
+                                               "A tab renamed by hand keeps its name."));
+    connect(m_tabTitleCombo, &QComboBox::currentIndexChanged, this,
+            [this] { AppSettings::instance().setTabTitleFromProgram(m_tabTitleCombo->currentData().toBool()); });
+
+    // --- Terminal
+    m_scrollbackSpin->setRange(AppSettings::kMinScrollbackLines, AppSettings::kMaxScrollbackLines);
+    m_scrollbackSpin->setSingleStep(1000);
+    m_scrollbackSpin->setGroupSeparatorShown(true);
+    m_scrollbackSpin->setSuffix(QStringLiteral(" lines"));
+    m_scrollbackSpin->setValue(AppSettings::instance().scrollbackLines());
+    m_scrollbackSpin->setToolTip(QStringLiteral("How much output each terminal keeps to scroll back to and search."));
+    // On leaving the field, not on every digit typed: shrinking drops lines.
+    connect(m_scrollbackSpin, &QSpinBox::editingFinished, this,
+            [this] { AppSettings::instance().setScrollbackLines(m_scrollbackSpin->value()); });
+
+    m_confirmPasteCombo->addItem(QStringLiteral("Paste straight away"), false);
+    m_confirmPasteCombo->addItem(QStringLiteral("Ask first"), true);
+    m_confirmPasteCombo->setCurrentIndex(AppSettings::instance().confirmMultilinePaste() ? 1 : 0);
+    m_confirmPasteCombo->setToolTip(QStringLiteral("Several lines pasted into a shell run as commands, one after the other."));
+    connect(m_confirmPasteCombo, &QComboBox::currentIndexChanged, this,
+            [this] { AppSettings::instance().setConfirmMultilinePaste(m_confirmPasteCombo->currentData().toBool()); });
+
+    m_bellCombo->addItem(QStringLiteral("Nothing"), static_cast<int>(AppSettings::BellAction::Nothing));
+    m_bellCombo->addItem(QStringLiteral("Flash the tab and the taskbar"), static_cast<int>(AppSettings::BellAction::Flash));
+    m_bellCombo->addItem(QStringLiteral("Flash and play the system sound"), static_cast<int>(AppSettings::BellAction::FlashAndSound));
+    m_bellCombo->setCurrentIndex(qMax(0, m_bellCombo->findData(static_cast<int>(AppSettings::instance().bellAction()))));
+    connect(m_bellCombo, &QComboBox::currentIndexChanged, this,
+            [this] { AppSettings::instance().setBellAction(static_cast<AppSettings::BellAction>(m_bellCombo->currentData().toInt())); });
+
     refreshColorButtons();
 
     auto *form = new QFormLayout();
     form->addRow(QStringLiteral("App theme:"), m_themeCombo);
     form->addRow(QStringLiteral("Terminal color scheme:"), m_colorSchemeCombo);
     form->addRow(QStringLiteral("Terminal font:"), m_fontCombo);
+    form->addRow(QString(), m_fontNote);
     form->addRow(QStringLiteral("Font size:"), m_fontSizeSpin);
+    form->addRow(QStringLiteral("Line spacing:"), m_lineSpacingSpin);
+    form->addRow(QStringLiteral("Font ligatures:"), m_ligaturesCombo);
     form->addRow(QStringLiteral("Default keyboard profile:"), m_keyboardProfileCombo);
     form->addRow(QStringLiteral("Tab activity:"), m_tabActivityCombo);
+    form->addRow(QStringLiteral("Tab title:"), m_tabTitleCombo);
+
+    auto *terminalHeading = new QLabel(QStringLiteral("<b>Terminal</b>"), this);
+    form->addRow(terminalHeading);
+    form->addRow(QStringLiteral("Scrollback:"), m_scrollbackSpin);
+    form->addRow(QStringLiteral("Pasting several lines:"), m_confirmPasteCombo);
+    form->addRow(QStringLiteral("Bell:"), m_bellCombo);
 
     auto *panesHeading = new QLabel(QStringLiteral("<b>Split panes</b>"), this);
     form->addRow(panesHeading);
@@ -174,16 +262,6 @@ void SettingsDialog::applyTheme()
 {
     AppSettings::instance().setTheme(m_themeCombo->currentText());
     Theme::apply(m_themeCombo->currentText());
-}
-
-void SettingsDialog::applyTerminalAppearance()
-{
-    AppSettings::instance().setColorScheme(m_colorSchemeCombo->currentText());
-
-    QFont font = m_fontCombo->currentFont();
-    font.setStyleHint(QFont::TypeWriter);
-    font.setPointSize(m_fontSizeSpin->value());
-    AppSettings::instance().setTerminalFont(font);
 }
 
 void SettingsDialog::applyKeyboardProfile()

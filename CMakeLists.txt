@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 # NOTE: installer/lvdterm.iss has its own hardcoded AppVersion - not
 # auto-synced with this (the installer isn't part of the CMake build).
 # Bump both together.
-project(lvdterm VERSION 1.1 LANGUAGES CXX C) # C needed for vendored libssh2
+project(lvdterm VERSION 1.2 LANGUAGES CXX C) # C needed for vendored libssh2
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,7 +15,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Debug)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network SerialPort)
+# 6.7 is the floor: the terminal font code uses QFont::setFeature() (new in
+# 6.7) without version guards. Windows builds with 6.11, the AppImage with
+# the 6.8 LTS binaries (see packaging/linux/README.md).
+find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets Network SerialPort)
 
 # EXCLUDE_FROM_ALL: both of these are statically linked into lvdterm
 # with nothing of their own to ship separately - without this, their own
@@ -54,6 +57,13 @@ add_subdirectory(third_party/libssh2 EXCLUDE_FROM_ALL)
 include(third_party/freerdp.cmake)
 
 add_subdirectory(src)
+
+# The tests (see tests/CMakeLists.txt) are not part of an ordinary build.
+option(LVDTERM_BUILD_TESTS "Build lvdterm's tests, run with ctest" OFF)
+if(LVDTERM_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
 
 # Packaging: a .deb via CPack's Debian generator - the Linux equivalent
 # of installer/lvdterm.iss (that file stays Windows-only/untouched; see

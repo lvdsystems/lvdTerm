@@ -16,6 +16,8 @@
 //
 // Every function here is blocking and meant to be called from a
 // dedicated worker thread, never the GUI thread.
+class QWidget;
+
 namespace SshConnectHelper
 {
 
@@ -42,16 +44,27 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
 bool handshakeAndVerifyHostKey(LIBSSH2_SESSION *session, libssh2_socket_t socket, const QString &host, quint16 port, QObject *promptTarget,
                                 QString *error);
 
-// Tries password or public-key auth per settings.authMethod, then falls
-// back to a password-style keyboard-interactive prompt if that's what
-// the server actually wants and a password is available (no 2FA/OTP
-// support). Returns false on failure with *error set.
+// Tries password, public-key or agent auth per settings.authMethod, then -
+// if the server is still not satisfied and offers it - keyboard-interactive:
+// a lone hidden "Password:" question is answered with the password on hand,
+// anything else (a verification code, several questions) is put to the user
+// through promptTarget's Q_INVOKABLE
+// "SshKeyboardAnswers answerKeyboardInteractive(QString, QString, QStringList, QList<bool>)"
+// (title, instruction, questions, whether each answer may be shown), called
+// with a *blocking* queued call like confirmHostKey(). With no promptTarget
+// every question gets the password. Returns false on failure with *error
+// set; *cancelled tells a prompt the user dismissed from a refusal.
 //
 // settings.username/password must already be resolved by this point -
 // see SshCredentialDialog::resolve(), called once per connection attempt
 // before either an SshTransport or SftpSession (let alone this function)
 // ever exists.
-bool authenticate(LIBSSH2_SESSION *session, const SshConnectionSettings &settings, QString *error);
+bool authenticate(LIBSSH2_SESSION *session, const SshConnectionSettings &settings, QString *error, QObject *promptTarget = nullptr,
+                  bool *cancelled = nullptr);
+
+// The dialog behind answerKeyboardInteractive(), for the GUI thread.
+SshKeyboardAnswers askKeyboardInteractive(QWidget *parent, const QString &title, const QString &instruction, const QStringList &questions,
+                                          const QList<bool> &echo);
 
 // connectSocket() leaves a bounded SO_RCVTIMEO/SO_SNDTIMEO on the socket
 // so the handshake/auth calls above can't hang forever on a host that

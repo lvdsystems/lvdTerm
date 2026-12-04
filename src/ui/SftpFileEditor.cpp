@@ -48,10 +48,16 @@ SftpFileEditor::SftpFileEditor(const SshConnectionSettings &settings, const QStr
 
     m_localPath = m_tempDir.path() + QLatin1Char('/') + QFileInfo(remotePath).fileName();
 
-    QFont font = AppSettings::instance().terminalFont();
-    m_edit->setFont(font);
+    // The terminal's font, also when it is changed in Settings while the
+    // editor is open.
+    auto followTerminalFont = [this] {
+        const QFont font = AppSettings::instance().terminalFont();
+        m_edit->setFont(font);
+        m_edit->setTabStopDistance(4 * QFontMetricsF(font).horizontalAdvance(QLatin1Char(' ')));
+    };
+    followTerminalFont();
+    connect(&AppSettings::instance(), &AppSettings::terminalAppearanceChanged, this, followTerminalFont);
     m_edit->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_edit->setTabStopDistance(4 * QFontMetrics(font).horizontalAdvance(QLatin1Char(' ')));
     m_edit->setEnabled(false); // until the download finishes
     connect(m_edit->document(), &QTextDocument::modificationChanged, this, [this] { updateTitle(); });
 

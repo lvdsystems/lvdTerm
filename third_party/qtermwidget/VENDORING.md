@@ -73,6 +73,43 @@ upstream except where noted below.
 
 - **`Emulation.h`/`.cpp`** (`clearScreenAndHistory()`, new method)
 
+- **Text drawing on the cell grid** (`TerminalDisplay.cpp`: `fontChange()`,
+  `setVTFont()`, `drawCharacters()`, `drawTextFragment()`, `drawContents()`,
+  new `drawGridText()` / `isPlainChar()` / `setLigatures()`). Upstream drew
+  runs of text at the font's own advance and measured with integer metrics,
+  so text drifted from the cursor and the selection whenever the font did
+  not match the cell exactly. Now:
+  - metrics are fractional (`QFontMetricsF`); the difference between the
+    real advance and the (whole-pixel) cell goes into the font as letter
+    spacing, so ordinary text advances by exactly one cell;
+  - any character that is not "plain" (from a fallback font, wide, with
+    combining marks, or any character of a font that is not fixed pitch)
+    is drawn alone in its cell(s): centred if narrower, scaled down if
+    wider. `_fixedFont`, `textWidth()` and the `tooWide` path are gone;
+  - bold is not used when the bold face is wider than the regular one;
+  - ligatures (`liga`/`clig`/`calt`/`dlig`) are off unless
+    `setLigatures(true)`;
+  - underline / strike-out / overline are drawn as lines over the cells;
+  - each row is clipped to its own height;
+  - the line spacing is split above and below the text.
+  Do not try to place glyphs one by one from `QTextLine::glyphRuns()`: its
+  `stringIndexes()` are not reliable enough to tell which cell a glyph
+  belongs to (tried; whole groups of glyphs report the same index).
+- **Block elements U+2580-259F** are drawn as rectangles
+  (`drawBlockChar()`), like the box-drawing range; `Character::isLineChar()`
+  and `isLineCharString()` cover U+2500-259F.
+- **Characters are `char32_t`** (`Character::character`, `receiveChar()`,
+  the token buffer, the decoders' strings, `konsole_wcwidth()`), no longer
+  `wchar_t`. On Windows `wchar_t` is 16 bits: a character above U+FFFF was
+  stored as two surrogate halves in two cells, and the hash that stands for
+  a combining sequence (`RE_EXTENDED_CHAR`) was truncated.
+- **`Character::rendition` is 16 bits** (also in `History.h`, `Screen.h`,
+  `TerminalCharacterDecoder.h`): `RE_STRIKEOUT`, `RE_CONCEAL` and
+  `RE_OVERLINE` are bits 8-10 and were lost in the upstream 8-bit field.
+- These files are CRLF in the repository: do not run `sed -i` from Git
+  Bash on them (it rewrites them with LF and the diff becomes the whole
+  file).
+
 ## Written from scratch (not from upstream)
 
 - **`qtermwidget_export.h`**: upstream generates this via CMake's

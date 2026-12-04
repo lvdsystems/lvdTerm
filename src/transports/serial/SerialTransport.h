@@ -19,6 +19,20 @@ public:
     void disconnectFromHost() override;
     void resize(int cols, int rows) override;
 
+    // The modem control lines, while the port is open.
+    bool dtr() const;
+    void setDtr(bool on);
+    bool rts() const;
+    void setRts(bool on);
+    bool rtsIsOurs() const { return m_settings.flowControl != QSerialPort::HardwareControl; }
+    // A break condition (the line held low) for a quarter of a second -
+    // what many boot loaders and consoles take as "attention".
+    void sendBreak();
+
+    // What goes on the wire for what the terminal wants to send: each
+    // carriage return (the Enter key) as the chosen line ending.
+    static QByteArray outgoing(const QByteArray &data, SerialPortSettings::LineEnding lineEnding);
+
 public slots:
     void write(const QByteArray &data) override;
 

@@ -39,6 +39,10 @@ public:
     // up front, before this transport even exists) - this is purely a
     // post-failure retry.
     Q_INVOKABLE SshCredentialPrompt promptForPassword(const QString &host, const QString &username);
+    // The server's own questions (a verification code...) - see
+    // SshConnectHelper::authenticate(). Same blocking-queued-call contract.
+    Q_INVOKABLE SshKeyboardAnswers answerKeyboardInteractive(const QString &title, const QString &instruction, const QStringList &questions,
+                                                             const QList<bool> &echo);
 
 signals:
     // A password typed at the "wrong password" prompt worked (see SshWorker).

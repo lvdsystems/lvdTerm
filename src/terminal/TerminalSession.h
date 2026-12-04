@@ -35,6 +35,9 @@ public:
 
     Konsole::Vt102Emulation *emulation() const { return m_emulation; }
 
+    // How many lines of scrollback are kept (what is there stays, up to the new size).
+    void setScrollbackLines(int lines);
+
     // Tells the transport the view's current columns/lines again, even if
     // they haven't changed (e.g. right after a (re)connect).
     void resendTerminalSize() { updateTerminalSize(); }
@@ -42,6 +45,9 @@ public:
 signals:
     void titleChanged(int titleId, const QString &newTitle);
     void bellRequest(const QString &message);
+    // Bytes sent because the user typed or pasted - not the emulation's own
+    // answers to the remote program (cursor position reports and the like).
+    void userInput(const QByteArray &data);
 
 private slots:
     void onTransportReadyRead(const QByteArray &data);
@@ -54,4 +60,6 @@ private:
     Konsole::Vt102Emulation *m_emulation = nullptr;
     QPointer<Transport> m_transport;
     QPointer<TerminalDisplay> m_view;
+    int m_scrollbackLines = 5000;
+    bool m_handlingKey = false; // inside a key press / paste from the view
 };

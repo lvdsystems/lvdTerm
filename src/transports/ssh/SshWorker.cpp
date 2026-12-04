@@ -64,8 +64,11 @@ void SshWorker::start()
     // to fix in the connection's settings, not paper over live.
     constexpr int kMaxPasswordAttempts = 3;
     bool passwordChanged = false;
-    for (int attempt = 1; !SshConnectHelper::authenticate(m_session, m_settings, &error); ++attempt) {
-        const bool canRetry = m_settings.authMethod == SshConnectionSettings::AuthMethod::Password && attempt < kMaxPasswordAttempts && m_transport;
+    bool cancelled = false;
+    for (int attempt = 1; !SshConnectHelper::authenticate(m_session, m_settings, &error, m_transport, &cancelled); ++attempt) {
+        // Not after the user dismissed one of the server's own questions.
+        const bool canRetry = m_settings.authMethod == SshConnectionSettings::AuthMethod::Password && attempt < kMaxPasswordAttempts && m_transport
+            && !cancelled;
         if (!canRetry) {
             emit errorOccurred(error);
             teardown();

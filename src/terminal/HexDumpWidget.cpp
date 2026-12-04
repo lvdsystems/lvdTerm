@@ -11,6 +11,8 @@
 #include <QTextCursor>
 #include <QVBoxLayout>
 
+#include "core/AppSettings.h"
+
 namespace
 {
 // Every row's hex column is padded to this width (computed once from a
@@ -47,13 +49,11 @@ HexDumpWidget::HexDumpWidget(QWidget *parent) : QWidget(parent), m_textEdit(new 
     m_textEdit->setReadOnly(true);
     m_textEdit->setLineWrapMode(QPlainTextEdit::NoWrap);
     m_textEdit->setUndoRedoEnabled(false); // never edited by the user - no undo history to keep
-#ifdef _WIN32
-    QFont monoFont(QStringLiteral("Consolas"));
-#else
-    QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-#endif
-    monoFont.setStyleHint(QFont::Monospace);
-    m_textEdit->setFont(monoFont);
+    // The terminal's own font, also when it is changed in Settings while
+    // this view is open.
+    auto followTerminalFont = [this] { m_textEdit->setFont(AppSettings::instance().terminalFont()); };
+    followTerminalFont();
+    connect(&AppSettings::instance(), &AppSettings::terminalAppearanceChanged, this, followTerminalFont);
 
     m_groupingCombo->addItem(QStringLiteral("Byte"), static_cast<int>(Grouping::Byte));
     m_groupingCombo->addItem(QStringLiteral("Word"), static_cast<int>(Grouping::Word));

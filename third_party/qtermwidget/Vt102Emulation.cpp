@@ -200,7 +200,7 @@ void Vt102Emulation::addArgument()
   argv[argc] = 0;
 }
 
-void Vt102Emulation::addToCurrentToken(wchar_t cc)
+void Vt102Emulation::addToCurrentToken(char32_t cc)
 {
   tokenBuffer[tokenBufferPos] = cc;
   tokenBufferPos = qMin(tokenBufferPos+1,MAX_TOKEN_LENGTH-1);
@@ -281,7 +281,7 @@ void Vt102Emulation::initTokenizer()
 #define DEL 127
 
 // process an incoming unicode character
-void Vt102Emulation::receiveChar(wchar_t cc)
+void Vt102Emulation::receiveChar(char32_t cc)
 {
   if (cc == DEL)
     return; //VT100: ignore.
@@ -329,7 +329,7 @@ void Vt102Emulation::receiveChar(wchar_t cc)
   // advance the state
   addToCurrentToken(cc);
 
-  wchar_t* s = tokenBuffer;
+  char32_t* s = tokenBuffer;
   int  p = tokenBufferPos;
 
   if (getMode(MODE_Ansi))
@@ -491,7 +491,7 @@ void Vt102Emulation::processWindowAttributeChange()
   // copy from the first char after ';', and skipping the ending delimiter
   // 0x07 or 0x92. Note that as control characters in OSC text parts are
   // ignored, only the second char in ST ("\e\\") is appended to tokenBuffer.
-  QString newValue = QString::fromWCharArray(tokenBuffer + i + 1, tokenBufferPos-i-2);
+  QString newValue = QString::fromUcs4(tokenBuffer + i + 1, tokenBufferPos-i-2);
 
   // OSC 8 ; params ; URI ST  — hyperlinks (per-screen pen state)
   if (attributeToChange == 8)
@@ -550,7 +550,7 @@ void Vt102Emulation::updateTitle()
    about this mapping.
 */
 
-void Vt102Emulation::processToken(int token, wchar_t p, int q)
+void Vt102Emulation::processToken(int token, char32_t p, int q)
 {
   switch (token)
   {
@@ -1331,7 +1331,7 @@ void Vt102Emulation::sendKeyEvent(QKeyEvent* event, bool fromPaste)
 
 // Apply current character map.
 
-wchar_t Vt102Emulation::applyCharset(wchar_t c)
+char32_t Vt102Emulation::applyCharset(char32_t c)
 {
   if (CHARSET.graphic && 0x5f <= c && c <= 0x7e) return vt100_graphics[c-0x5f];
   if (CHARSET.pound && c == '#' ) return 0xa3; //This mode is obsolete
@@ -1545,7 +1545,7 @@ void Vt102Emulation::reportDecodingError()
 {
   if (tokenBufferPos == 0 || ( tokenBufferPos == 1 && (tokenBuffer[0] & 0xff) >= 32) )
     return;
-  qCDebug(qtermwidgetLogger) << "Undecodable sequence:" << QString::fromWCharArray(tokenBuffer, tokenBufferPos);
+  qCDebug(qtermwidgetLogger) << "Undecodable sequence:" << QString::fromUcs4(tokenBuffer, tokenBufferPos);
 }
 
 //#include "Vt102Emulation.moc"

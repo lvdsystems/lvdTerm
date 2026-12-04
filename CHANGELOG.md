@@ -1,5 +1,128 @@
 # Changelog
 
+## 1.2
+
+### New Features
+- **Font ligatures** setting (Settings > General): programming ligatures such
+  as `->` or `!=` drawn as one symbol by fonts like Cascadia Code or Fira Code
+  are now off by default, and can be turned on.
+- **Line spacing** setting: extra space between the terminal's rows.
+- **Split pane picker** redesigned: the pane that asks what to open after Split
+  Right / Down now shows the saved connections as the same folder tree as the
+  Saved Connections dock, with a search box that has the keyboard from the
+  start. Typing filters by name, folder, host, user or type (every word must
+  match, so `prod db` finds `Production/db-01`); Up / Down move through the
+  matches, Enter connects, Esc cancels. On top: the same connection as the pane
+  being split, a local shell or a new SSH, Telnet, Serial, VNC or RDP
+  connection, and the connections used last.
+- **Saved Connections dock**: a filter box, an icon per connection type, folders
+  remember whether they were closed, and More > Import / Export Connections to
+  move the connections to another computer (saved passwords are left out unless
+  asked for).
+- **Zoom**: Ctrl+wheel, Ctrl+`+`, Ctrl+`-` and Ctrl+0 change the terminal font
+  size (also in the View menu).
+- **Keyboard navigation**: Ctrl+Tab / Ctrl+Shift+Tab for the next / previous tab,
+  Alt+1...9 for a tab by number, Ctrl+Alt+arrows to move between split panes.
+  All can be changed in Settings > Keyboard Shortcuts.
+- **Find in scrollback**: every match on screen is highlighted, the bar shows
+  how many there are and which one is selected ("3 of 17"), and has Match case
+  and Regular expression switches. The text is now searched as typed; turn on
+  Regular expression for the previous behaviour. Enter goes to the previous
+  match, Shift+Enter to the next.
+- **Scrollback size** setting (Settings > General > Terminal), 100 to 1,000,000
+  lines; it applies to the open terminals too.
+- **Paste guard**: pasting more than one line asks first, showing the text.
+  It can be turned off in Settings.
+- **Bell**: a bell from the remote program flashes the tab (its halo) and the
+  taskbar entry; Settings can add the system sound or turn it off.
+- **Tab title from the remote program** (Settings, off by default): the tab
+  shows the title the shell or program sets, unless the tab was renamed by hand.
+- **Per-connection look**: a saved connection can have its own colour scheme
+  and font size (Edit Connection), for instance to tell production from test.
+  Zooming such a pane changes that pane only.
+- **Disconnect** (pane menu, status strip menu): closes the connection and
+  keeps the pane and its output, with a Reconnect button. **Reconnect** keeps
+  the output too. **Connection > Reconnect All** reconnects every pane that
+  lost its connection.
+- **Remote desktops (VNC, RDP)**: Send Ctrl+Alt+Del, Fit to Pane / Actual Size
+  (a desktop larger than the pane slides under the mouse) and Full Screen, in
+  the pane menu (Shift+right-click). A padlock in the pane's status strip
+  marks an encrypted VNC session. A VNC password typed at the prompt is kept
+  for that pane's reconnects.
+- **Full Screen** (View menu, F11): the current tab over the whole screen.
+- **Pane buttons**: at the right of each pane's title strip - Clear Screen and
+  Clear Buffer (terminals), Split Horizontally, Split Vertically and Close
+  Pane. They step aside when the pane is narrow.
+- **SSH agent**: a new authentication choice for SSH connections - the keys
+  held by a running agent (Pageant or the OpenSSH agent on Windows, ssh-agent
+  on Linux), so no key file or passphrase is kept in lvdterm.
+- **SSH verification codes (2FA)**: questions the server asks while logging in
+  (a one-time code, a second password) are shown in a prompt and answered by
+  you, instead of every question being answered with the saved password. A
+  server that wants a key and then a code is handled too.
+- **Links**: web and e-mail addresses in the terminal are underlined under the
+  mouse; Ctrl+click opens one, and the pane menu offers Open Link and Copy
+  Link Address.
+- **Send Input to All Panes** (pane menu of a split tab): what you type in one
+  pane goes to every terminal pane of the tab, marked in their status strips.
+- **Serial**: Send Break, DTR and RTS in the pane menu; per connection, what
+  Enter sends (CR, LF or CR+LF), local echo, and the state of DTR / RTS when
+  the port is opened.
+- **Session log names**: a saved connection's log file name can contain `%D`
+  (date), `%T` (time), `%H` (host or port) and `%N` (the connection's name),
+  e.g. `logs/%N_%D_%T.log` for a new file each session; missing folders are
+  created. "New log file every ... MB" starts a new file at that size and
+  keeps the last five (`.1` to `.5`).
+- **SFTP dock**: Cancel beside the progress bar stops the transfer under way
+  and drops those waiting after it (nothing half-written is left behind);
+  the status line tells how many are waiting. **Permissions...** in a file's
+  or folder's menu changes its permissions (check boxes or the number).
+- **Command line**: `lvdterm --profile NAME` opens a saved connection;
+  `lvdterm ssh user@host[:port]`, `telnet host[:port]`, `serial COM3 115200`,
+  `vnc host[:display]` and `rdp user@host` open a new one. Several can be
+  given, each in its own tab; `lvdterm --help` lists them. Passwords are
+  never taken from the command line.
+- Strike-out and overline text attributes are shown.
+
+### Bugfix
+- Remote desktops (VNC, RDP): the Full Screen key (F11) went to the remote
+  machine, so there was no key to leave full screen. It now always belongs to
+  lvdterm; every other key still goes to the remote desktop.
+- SSH and SFTP: a host reachable only over IPv6 could not be connected to, and
+  "localhost" failed when the server listened on only one of 127.0.0.1 and
+  ::1. Every address of the host is now tried.
+- Find in scrollback: with more output than fits on screen, the match found
+  was selected on the wrong line (or not shown at all), and the search could
+  crash.
+- Terminal fonts: text no longer drifts away from the cursor and the selection
+  with fonts or display scales (125%, 150%) where a character isn't a whole
+  number of pixels wide. Every character is now drawn in its own cell.
+- Fonts without a real bold (Lucida Console, for instance): bold text was wider
+  than its cells and ran over what followed. Such fonts now show bold with the
+  bright colour only.
+- Characters taken from another font (symbols, arrows, CJK, emoji) are centred
+  in their cell, or made smaller when too wide, instead of overlapping their
+  neighbours; tall ones no longer leave marks in the rows above and below.
+- Block and shade characters (progress bars, `htop` meters) are drawn without
+  gaps or uneven steps.
+- Windows: characters above U+FFFF (emoji, mathematical letters) took the wrong
+  number of columns and could be split in two; letters with combining accents
+  could be shown wrong.
+- Settings: changing the colour scheme or the font size could replace the
+  terminal font with another one when the saved font was not in the list. A
+  saved font that isn't installed is now reported instead.
+- Fonts that are not strictly fixed-width are laid out on the same grid, so
+  columns and mouse positions agree.
+- The hex view and the SFTP file editor use the terminal font and follow it
+  when it is changed.
+
+### Other
+- Windows build: OpenSSL updated to 4.1.1.
+- Qt 6.7 or newer is required; the AppImage is built with Qt 6.8.
+- Tests: `-DLVDTERM_BUILD_TESTS=ON` builds three test programs run by `ctest`
+  (command line, saved connections, session logs, the terminal view, the
+  split picker). See `tests/CMakeLists.txt`.
+
 ## 1.1
 
 ### New Features

@@ -3,6 +3,7 @@
 #include <QAction>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDrag>
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
@@ -11,7 +12,9 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -23,12 +26,16 @@
 #include <QApplication>
 #include <QPainter>
 #include <QShortcut>
+#include <QTextStream>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
+#include "Filter.h"
 #include "HexDumpWidget.h"
 #include "HistorySearch.h"
 #include "ScreenWindow.h"
+#include "TerminalCharacterDecoder.h"
 #include "TerminalSession.h"
 #include "core/AppSettings.h"
 #include "core/ReconnectPolicy.h"
@@ -36,6 +43,7 @@
 #include "core/Transport.h"
 #include "transports/rdp/RdpTransport.h"
 #include "transports/ssh/SshTransport.h"
+#include "transports/vnc/VncClient.h"
 #include "transports/vnc/VncTransport.h"
 #include "ui/RdpWidget.h"
 #include "ui/VncWidget.h"
@@ -92,6 +100,99 @@ private:
 // The small "Copied to clipboard" pill that flashes at a pane's bottom
 // right after a copy. Transparent to the mouse so it never gets in the
 // way of the terminal underneath.
+// A button of the pane's title strip. Draws its own sign with the palette's
+// text colour, so it follows the theme.
+class PaneButton : public QToolButton
+{
+public:
+    enum Sign
+    {
+        ClearScreen,
+        ClearBuffer,
+        SplitHorizontally,
+        SplitVertically,
+        Close,
+    };
+
+    PaneButton(Sign sign, const QString &toolTip, QWidget *parent)
+        : QToolButton(parent)
+        , m_sign(sign)
+    {
+        setToolTip(toolTip);
+        setAutoRaise(true);
+        setFocusPolicy(Qt::NoFocus); // the keyboard stays with the terminal
+        setCursor(Qt::ArrowCursor);  // not the strip's "drag me" hand
+        const int height = qMax(16, fontMetrics().height());
+        setFixedSize(height + 6, height);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        if (underMouse() && isEnabled()) {
+            painter.setPen(Qt::NoPen);
+            QColor back = m_sign == Close ? QColor(0xc0, 0x39, 0x2b) : palette().color(QPalette::Text);
+            back.setAlpha(m_sign == Close ? (isDown() ? 255 : 210) : (isDown() ? 70 : 40));
+            painter.setBrush(back);
+            painter.drawRoundedRect(rect(), 3, 3);
+        }
+
+        QColor ink = palette().color(QPalette::Text);
+        if (m_sign == Close && underMouse())
+            ink = Qt::white;
+        else
+            ink.setAlpha(underMouse() ? 255 : 170);
+        painter.setPen(QPen(ink, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+
+        // A 12 x 10 box in the middle.
+        const QRectF box(width() / 2.0 - 6, height() / 2.0 - 5, 12, 10);
+        switch (m_sign) {
+        case ClearScreen: // an empty screen, struck out
+            painter.drawRoundedRect(box, 1.5, 1.5);
+            painter.drawLine(QPointF(box.left() + 3, box.bottom() - 2.5), QPointF(box.right() - 3, box.top() + 2.5));
+            break;
+        case ClearBuffer: // lines of text, struck out
+            for (int line = 0; line < 4; ++line) {
+                const qreal y = box.top() + 0.5 + line * 3;
+                painter.drawLine(QPointF(box.left(), y), QPointF(box.right() - (line % 2 ? 4 : 0), y));
+            }
+            painter.setPen(QPen(ink, 1.6, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(QPointF(box.left() + 1, box.bottom()), QPointF(box.right() - 1, box.top()));
+            break;
+        case SplitHorizontally: // two panes side by side
+            painter.drawRoundedRect(box, 1.5, 1.5);
+            painter.drawLine(QPointF(box.center().x(), box.top()), QPointF(box.center().x(), box.bottom()));
+            break;
+        case SplitVertically: // one pane above the other
+            painter.drawRoundedRect(box, 1.5, 1.5);
+            painter.drawLine(QPointF(box.left(), box.center().y()), QPointF(box.right(), box.center().y()));
+            break;
+        case Close:
+            painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(QPointF(box.center().x() - 4, box.center().y() - 4), QPointF(box.center().x() + 4, box.center().y() + 4));
+            painter.drawLine(QPointF(box.center().x() + 4, box.center().y() - 4), QPointF(box.center().x() - 4, box.center().y() + 4));
+            break;
+        }
+    }
+
+    void enterEvent(QEnterEvent *event) override
+    {
+        QToolButton::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent *event) override
+    {
+        QToolButton::leaveEvent(event);
+        update();
+    }
+
+private:
+    Sign m_sign;
+};
+
 class CopiedToast : public QWidget
 {
 public:
@@ -143,6 +244,8 @@ TerminalView::TerminalView(Transport *transport, TransportFactory recreate, std:
     , m_countdownTimer(new QTimer(this))
 {
     m_transport->setParent(this);
+    if (m_sessionSnapshot)
+        m_ownFontSize = m_sessionSnapshot->fontSize;
 
     if (m_hexMode) {
         m_hexView = new HexDumpWidget(this);
@@ -192,8 +295,44 @@ TerminalView::TerminalView(Transport *transport, TransportFactory recreate, std:
     m_statusIconLabel = new QLabel(statusBar);
     m_statusTextLabel = new QLabel(statusBar);
     m_statusTextLabel->setStyleSheet(QStringLiteral("color: palette(mid);"));
+    m_statusLockLabel = new QLabel(statusBar);
+    m_statusLockLabel->setToolTip(QStringLiteral("This session is encrypted"));
+    m_statusLockLabel->hide();
     statusLayout->addWidget(m_statusIconLabel);
+    statusLayout->addWidget(m_statusLockLabel);
     statusLayout->addWidget(m_statusTextLabel, 1);
+    m_statusBroadcastLabel = new QLabel(QStringLiteral("input to all panes"), statusBar);
+    m_statusBroadcastLabel->setStyleSheet(QStringLiteral("color: white; background-color: #c0392b; padding: 0px 6px; border-radius: 3px;"));
+    m_statusBroadcastLabel->setToolTip(QStringLiteral("What you type in a pane of this tab is sent to all of its panes"));
+    m_statusBroadcastLabel->hide();
+    statusLayout->addWidget(m_statusBroadcastLabel);
+
+    // At the right: what is otherwise a right-click away.
+    m_statusButtons = new QWidget(statusBar);
+    auto *buttonsLayout = new QHBoxLayout(m_statusButtons);
+    buttonsLayout->setContentsMargins(0, 0, 0, 0);
+    buttonsLayout->setSpacing(1);
+    if (!m_hexMode && !m_vncMode && !m_rdpMode) {
+        auto *clearScreenButton = new PaneButton(PaneButton::ClearScreen, QStringLiteral("Clear Screen"), m_statusButtons);
+        connect(clearScreenButton, &QToolButton::clicked, this, &TerminalView::clearScreen);
+        buttonsLayout->addWidget(clearScreenButton);
+        auto *clearBufferButton =
+            new PaneButton(PaneButton::ClearBuffer, QStringLiteral("Clear Buffer (the screen and the scrollback)"), m_statusButtons);
+        connect(clearBufferButton, &QToolButton::clicked, this, &TerminalView::clearBuffer);
+        buttonsLayout->addWidget(clearBufferButton);
+        buttonsLayout->addSpacing(6);
+    }
+    auto *splitHorizontallyButton = new PaneButton(PaneButton::SplitHorizontally, QStringLiteral("Split Horizontally"), m_statusButtons);
+    connect(splitHorizontallyButton, &QToolButton::clicked, this, [this] { emit splitRequested(Qt::Horizontal); });
+    buttonsLayout->addWidget(splitHorizontallyButton);
+    auto *splitVerticallyButton = new PaneButton(PaneButton::SplitVertically, QStringLiteral("Split Vertically"), m_statusButtons);
+    connect(splitVerticallyButton, &QToolButton::clicked, this, [this] { emit splitRequested(Qt::Vertical); });
+    buttonsLayout->addWidget(splitVerticallyButton);
+    buttonsLayout->addSpacing(6);
+    auto *closeButton = new PaneButton(PaneButton::Close, QStringLiteral("Close Pane"), m_statusButtons);
+    connect(closeButton, &QToolButton::clicked, this, &TerminalView::closeRequested);
+    buttonsLayout->addWidget(closeButton);
+    statusLayout->addWidget(m_statusButtons);
 
     // The pane's drag handle - see startPaneDrag().
     m_statusBarWidget = statusBar;
@@ -220,6 +359,9 @@ TerminalView::TerminalView(Transport *transport, TransportFactory recreate, std:
         QAction *reconnectAction = menu.addAction(QStringLiteral("Reconnect"));
         reconnectAction->setEnabled(m_transport->state() != Transport::State::Connecting);
         connect(reconnectAction, &QAction::triggered, this, &TerminalView::doReconnectNow);
+        QAction *disconnectAction = menu.addAction(QStringLiteral("Disconnect"));
+        disconnectAction->setEnabled(canDisconnect());
+        connect(disconnectAction, &QAction::triggered, this, &TerminalView::disconnectFromHost);
         // Clear Screen/Clear Buffer act on the VT100 emulation, which
         // hex mode doesn't have (see m_hexMode) - nothing for them to do.
         if (!m_hexMode && !m_vncMode && !m_rdpMode) {
@@ -236,6 +378,8 @@ TerminalView::TerminalView(Transport *transport, TransportFactory recreate, std:
 
     if (!m_hexMode && !m_vncMode && !m_rdpMode) {
         applyAppearance();
+        applyBehaviour();
+        connect(&AppSettings::instance(), &AppSettings::terminalBehaviourChanged, this, &TerminalView::applyBehaviour);
         m_display->setScrollBarPosition(QTermWidget::ScrollBarRight);
         m_display->setKeyboardCursorShape(QTermWidget::KeyboardCursorShape::BlockCursor);
         m_display->setBlinkingCursor(true);
@@ -293,6 +437,32 @@ TerminalView::TerminalView(Transport *transport, TransportFactory recreate, std:
         m_session->setKeyboardProfile(keyboardProfile);
         m_session->attachView(m_display);
 
+        // The window title a shell or program sets (OSC 0 = icon name and
+        // title, 2 = title) and its bell - MainWindow decides what they do.
+        connect(m_session, &TerminalSession::titleChanged, this, [this](int which, const QString &title) {
+            if ((which == 0 || which == 2) && !title.trimmed().isEmpty())
+                emit remoteTitleChanged(title.trimmed());
+        });
+        connect(m_session, &TerminalSession::userInput, this, &TerminalView::userInput);
+
+        // Links: URLs and e-mail addresses in the output are underlined
+        // under the mouse; Ctrl+click opens one (a plain click stays a
+        // click), and the pane menu offers Open / Copy.
+        auto *urlFilter = new Konsole::UrlFilter();
+        m_display->filterChain()->addFilter(urlFilter); // the chain owns it
+        connect(urlFilter, &Konsole::UrlFilter::activated, this, [](const QUrl &url, bool fromContextMenu) {
+            if (fromContextMenu || QApplication::keyboardModifiers().testFlag(Qt::ControlModifier))
+                openLink(url.toString());
+        });
+
+        connect(m_session, &TerminalSession::bellRequest, this, [this] {
+            // Not for what arrives with the login banner, nor more than twice a second.
+            if (m_lastBell.isValid() && m_lastBell.elapsed() < 500)
+                return;
+            m_lastBell.start();
+            emit bellRang();
+        });
+
         setFocusProxy(m_display);
     } else {
         setFocusProxy(m_rdpMode ? static_cast<QWidget *>(m_rdpView) : m_vncMode ? static_cast<QWidget *>(m_vncView) : static_cast<QWidget *>(m_hexView));
@@ -319,14 +489,110 @@ TerminalView::TerminalView(Transport *transport, TransportFactory recreate, std:
     // (not gated on reaching Connected) so nothing - including any
     // pre-connection banner - is missed.
     if (m_sessionSnapshot && m_sessionSnapshot->logSessionToFile && !m_sessionSnapshot->logFilePath.isEmpty())
-        startLogging(m_sessionSnapshot->logFilePath, m_sessionSnapshot->logIncludeTimestamps);
+        startLogging(expandLogPath(m_sessionSnapshot->logFilePath, *m_sessionSnapshot), m_sessionSnapshot->logIncludeTimestamps,
+                     static_cast<qint64>(m_sessionSnapshot->logMaxSizeMb) * 1024 * 1024);
 }
 
 void TerminalView::applyAppearance()
 {
-    m_display->setVTFont(AppSettings::instance().terminalFont());
-    m_display->setColorTable(ColorSchemes::table(AppSettings::instance().colorScheme()));
+    const AppSettings &settings = AppSettings::instance();
+    m_display->setLigatures(settings.terminalLigatures());
+    if (m_display->lineSpacing() != static_cast<uint>(settings.terminalLineSpacing()))
+        m_display->setLineSpacing(static_cast<uint>(settings.terminalLineSpacing()));
+    QFont font = settings.terminalFont();
+    if (m_ownFontSize > 0)
+        font.setPointSize(m_ownFontSize);
+    m_display->setVTFont(font);
+    m_display->setColorTable(ColorSchemes::table(colorSchemeName()));
     update(); // the canvas behind the content follows the scheme's background
+}
+
+QString TerminalView::colorSchemeName() const
+{
+    if (m_sessionSnapshot && !m_sessionSnapshot->colorScheme.isEmpty() && ColorSchemes::names().contains(m_sessionSnapshot->colorScheme))
+        return m_sessionSnapshot->colorScheme;
+    return AppSettings::instance().colorScheme();
+}
+
+void TerminalView::applyBehaviour()
+{
+    const AppSettings &settings = AppSettings::instance();
+    m_session->setScrollbackLines(settings.scrollbackLines());
+    m_display->setConfirmMultilinePaste(settings.confirmMultilinePaste());
+}
+
+void TerminalView::zoom(int direction)
+{
+    if (m_hexMode || m_vncMode || m_rdpMode || m_ownFontSize <= 0) {
+        AppSettings::instance().zoomTerminalFont(direction);
+        return;
+    }
+    // This pane has its connection's own size: only it changes.
+    m_ownFontSize = direction == 0 ? m_sessionSnapshot->fontSize
+                                   : qBound(AppSettings::kMinFontSize, m_ownFontSize + direction, AppSettings::kMaxFontSize);
+    applyAppearance();
+}
+
+QString TerminalView::linkAt(const QPoint &globalPos) const
+{
+    if (m_hexMode || m_vncMode || m_rdpMode)
+        return QString();
+    return m_display->linkAt(m_display->mapFromGlobal(globalPos));
+}
+
+void TerminalView::openLink(const QString &link)
+{
+    QString text = link.trimmed();
+    if (text.isEmpty())
+        return;
+    if (!text.contains(QLatin1String("://")))
+        text.prepend(text.contains(QLatin1Char('@')) ? QLatin1String("mailto:") : QLatin1String("http://"));
+    const QUrl url(text, QUrl::StrictMode);
+    // What a remote program prints must not be able to start anything but
+    // the browser or the mail program.
+    static const QStringList allowed = {QStringLiteral("http"), QStringLiteral("https"), QStringLiteral("ftp"), QStringLiteral("mailto")};
+    if (url.isValid() && allowed.contains(url.scheme().toLower()))
+        QDesktopServices::openUrl(url);
+}
+
+void TerminalView::setBroadcastMarker(bool on)
+{
+    m_statusBroadcastLabel->setVisible(on);
+}
+
+void TerminalView::sendCtrlAltDel()
+{
+    if (m_vncMode)
+        m_vncView->sendCtrlAltDel();
+    else if (m_rdpMode)
+        m_rdpView->sendCtrlAltDel();
+}
+
+bool TerminalView::remoteScaleToFit() const
+{
+    return m_vncMode ? m_vncView->scaleToFit() : m_rdpMode ? m_rdpView->scaleToFit() : true;
+}
+
+void TerminalView::setRemoteScaleToFit(bool fit)
+{
+    if (m_vncMode)
+        m_vncView->setScaleToFit(fit);
+    else if (m_rdpMode)
+        m_rdpView->setScaleToFit(fit);
+}
+
+void TerminalView::disconnectFromHost()
+{
+    if (!canDisconnect())
+        return;
+    m_userDisconnected = true;
+    m_countdownTimer->stop();
+    m_reconnectTimer->stop();
+    m_transport->disconnectFromHost();
+    // A transport that doesn't report the change by itself still leaves the
+    // pane with a way back.
+    if (m_transport->state() != Transport::State::Connected && m_transport->state() != Transport::State::Connecting)
+        showManualReconnectPrompt();
 }
 
 TerminalView::~TerminalView() = default;
@@ -385,6 +651,9 @@ void TerminalView::sendBytes(const QByteArray &bytes)
 void TerminalView::clearScreen()
 {
     m_session->emulation()->clearEntireScreen();
+    // The find bar counts what is left.
+    if (m_findCountTimer && m_findBar->isVisible() && !m_findEdit->text().isEmpty())
+        m_findCountTimer->start();
 }
 
 void TerminalView::clearBuffer()
@@ -393,6 +662,9 @@ void TerminalView::clearBuffer()
     // scrollback - see Emulation::clearScreenAndHistory()'s comment for
     // why clearHistory() alone left stale content/cursor position behind.
     m_session->emulation()->clearScreenAndHistory();
+    // The find bar counts what is left.
+    if (m_findCountTimer && m_findBar->isVisible() && !m_findEdit->text().isEmpty())
+        m_findCountTimer->start();
 }
 
 void TerminalView::ensureCorrectSize(const QSize &size)
@@ -451,6 +723,11 @@ bool TerminalView::eventFilter(QObject *watched, QEvent *event)
         case QEvent::MouseButtonRelease:
             m_dragArmed = false;
             break;
+        case QEvent::Resize:
+            // A narrow pane keeps its state and name; the buttons' actions
+            // are in the pane menu too.
+            m_statusButtons->setVisible(m_statusBarWidget->width() >= 280);
+            break;
         default:
             break;
         }
@@ -485,6 +762,20 @@ bool TerminalView::eventFilter(QObject *watched, QEvent *event)
         }
         default:
             break;
+        }
+    }
+
+    // Ctrl+wheel zooms (the terminal font size, a global setting).
+    if (watched == m_display && event->type() == QEvent::Wheel) {
+        auto *e = static_cast<QWheelEvent *>(event);
+        if (e->modifiers() == Qt::ControlModifier) {
+            m_zoomWheelDelta += e->angleDelta().y();
+            const int steps = m_zoomWheelDelta / 120; // one notch; a touchpad sends fractions of it
+            if (steps != 0) {
+                m_zoomWheelDelta -= steps * 120;
+                zoom(steps > 0 ? 1 : -1);
+            }
+            return true;
         }
     }
 
@@ -643,6 +934,9 @@ void TerminalView::hookTransportSignals()
             constexpr qint64 kGraceMs = 3000;
             if (!data.isEmpty() && m_connectedSince.isValid() && m_connectedSince.elapsed() >= kGraceMs)
                 emit outputActivity();
+            // New output may hold new matches: count again once it pauses.
+            if (m_findCountTimer && m_findBar->isVisible() && !m_findEdit->text().isEmpty())
+                m_findCountTimer->start();
         });
     }
 
@@ -694,6 +988,8 @@ void TerminalView::onStateChanged(Transport::State state)
     if (state == Transport::State::Connected) {
         m_attempt = 0;
         m_gaveUp = false;
+        m_userDisconnected = false;
+        m_lastBell.start(); // a bell in the login banner doesn't count
         hideOverlay();
         m_connectedSince.start();
         // Belt and braces: whatever size the transport was given while
@@ -706,7 +1002,7 @@ void TerminalView::onStateChanged(Transport::State state)
         // no "disconnect but keep the pane open" action, and closing the
         // pane deletes this object rather than leaving it around to
         // observe a deliberate disconnect.
-        if (m_autoReconnect) {
+        if (m_autoReconnect && !m_userDisconnected) {
             if (!m_gaveUp)
                 scheduleReconnect();
         } else {
@@ -796,6 +1092,7 @@ void TerminalView::doReconnectNow()
     // silent.
     m_gaveUp = false;
     m_attempt = 0;
+    m_userDisconnected = false;
 
     replaceTransport(m_recreate());
     connectToHost();
@@ -827,6 +1124,11 @@ bool TerminalView::reconfigure(Transport *transport, TransportFactory recreate, 
     m_recreate = std::move(recreate);
     m_sshSettings = std::move(sshSettings);
     m_sessionSnapshot = std::move(sessionSnapshot);
+    m_userDisconnected = false;
+    // The connection's own look may be among what changed.
+    m_ownFontSize = m_sessionSnapshot ? m_sessionSnapshot->fontSize : 0;
+    if (!m_hexMode && !m_vncMode && !m_rdpMode)
+        applyAppearance();
 
     m_countdownTimer->stop();
     m_reconnectTimer->stop();
@@ -926,7 +1228,7 @@ void TerminalView::paintEvent(QPaintEvent *)
     // background rather than the app's window colour, so the padding (and,
     // via PaneSplitter, the gap between panes) doesn't show as a lighter
     // band between dark terminals.
-    p.fillRect(rect(), ColorSchemes::background(AppSettings::instance().colorScheme()));
+    p.fillRect(rect(), ColorSchemes::background(colorSchemeName()));
 
     // Accent for the active pane, a quiet outline for the others - so
     // the edges of every pane read clearly in a split layout.
@@ -948,6 +1250,16 @@ void TerminalView::resizeEvent(QResizeEvent *event)
         m_overlay->setGeometry(rect());
 }
 
+namespace
+{
+// The find bar's options, shared by every pane for as long as the app runs.
+bool s_findMatchCase = false;
+bool s_findRegex = false;
+
+// Above this the count would take longer than it is worth.
+constexpr int kMaxLinesToCount = 300000;
+} // namespace
+
 void TerminalView::ensureFindBar()
 {
     if (m_findBar)
@@ -955,19 +1267,50 @@ void TerminalView::ensureFindBar()
 
     m_findBar = new QWidget(this);
     m_findEdit = new QLineEdit(m_findBar);
-    m_findEdit->setPlaceholderText(QStringLiteral("Find in scrollback (regex)..."));
+    m_findEdit->setPlaceholderText(QStringLiteral("Find in scrollback..."));
+    m_findEdit->setClearButtonEnabled(true);
     m_findStatusLabel = new QLabel(m_findBar);
+
+    auto makeToggle = [this](const QString &text, const QString &toolTip, bool checked) {
+        auto *button = new QToolButton(m_findBar);
+        button->setText(text);
+        button->setToolTip(toolTip);
+        button->setCheckable(true);
+        button->setChecked(checked);
+        button->setFocusPolicy(Qt::NoFocus); // the keyboard stays in the search box
+        return button;
+    };
+    m_findCaseButton = makeToggle(QStringLiteral("Aa"), QStringLiteral("Match case"), s_findMatchCase);
+    m_findRegexButton = makeToggle(QStringLiteral(".*"), QStringLiteral("Regular expression"), s_findRegex);
+    connect(m_findCaseButton, &QToolButton::toggled, this, [this](bool on) {
+        s_findMatchCase = on;
+        refreshFindMarks();
+    });
+    connect(m_findRegexButton, &QToolButton::toggled, this, [this](bool on) {
+        s_findRegex = on;
+        refreshFindMarks();
+    });
 
     auto *prevButton = new QPushButton(QStringLiteral("Previous"), m_findBar);
     auto *nextButton = new QPushButton(QStringLiteral("Next"), m_findBar);
-    auto *closeButton = new QPushButton(QStringLiteral("×"), m_findBar);
+    auto *closeButton = new QPushButton(QStringLiteral("\u00d7"), m_findBar);
     closeButton->setFixedWidth(24);
+    prevButton->setToolTip(QStringLiteral("Enter"));
+    nextButton->setToolTip(QStringLiteral("Shift+Enter"));
 
-    connect(m_findEdit, &QLineEdit::returnPressed, this, [this] { performSearch(false); });
+    // Enter looks further back (the newest output is at the bottom),
+    // Shift+Enter comes forward again.
+    connect(m_findEdit, &QLineEdit::returnPressed, this,
+            [this] { performSearch(QApplication::keyboardModifiers().testFlag(Qt::ShiftModifier)); });
     connect(prevButton, &QPushButton::clicked, this, [this] { performSearch(false); });
     connect(nextButton, &QPushButton::clicked, this, [this] { performSearch(true); });
     connect(closeButton, &QPushButton::clicked, this, &TerminalView::closeFindBar);
-    connect(m_findEdit, &QLineEdit::textEdited, this, [this] { m_hasMatch = false; });
+    connect(m_findEdit, &QLineEdit::textChanged, this, &TerminalView::refreshFindMarks);
+
+    m_findCountTimer = new QTimer(this);
+    m_findCountTimer->setSingleShot(true);
+    m_findCountTimer->setInterval(200);
+    connect(m_findCountTimer, &QTimer::timeout, this, &TerminalView::updateFindCount);
 
     auto *escapeShortcut = new QShortcut(Qt::Key_Escape, m_findBar);
     escapeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
@@ -976,6 +1319,8 @@ void TerminalView::ensureFindBar()
     auto *layout = new QHBoxLayout(m_findBar);
     layout->setContentsMargins(4, 2, 4, 2);
     layout->addWidget(m_findEdit, 1);
+    layout->addWidget(m_findCaseButton);
+    layout->addWidget(m_findRegexButton);
     layout->addWidget(prevButton);
     layout->addWidget(nextButton);
     layout->addWidget(m_findStatusLabel);
@@ -992,9 +1337,13 @@ void TerminalView::showFindBar()
     if (m_vncMode || m_rdpMode)
         return;
     ensureFindBar();
+    // The options may have been changed in another pane meanwhile.
+    m_findCaseButton->setChecked(s_findMatchCase);
+    m_findRegexButton->setChecked(s_findRegex);
     m_findBar->show();
     m_findEdit->setFocus();
     m_findEdit->selectAll();
+    refreshFindMarks();
 }
 
 void TerminalView::closeFindBar()
@@ -1004,7 +1353,10 @@ void TerminalView::closeFindBar()
 
     m_findBar->hide();
     m_hasMatch = false;
+    m_findCountTimer->stop();
 
+    if (!m_hexMode)
+        m_display->setSearchHighlight(QRegularExpression());
     if (Konsole::ScreenWindow *window = m_display->screenWindow()) {
         window->clearSelection();
         window->setTrackOutput(true);
@@ -1014,12 +1366,101 @@ void TerminalView::closeFindBar()
     setFocus(); // the focus proxy: the terminal display, or the hex view
 }
 
+QRegularExpression TerminalView::findPattern() const
+{
+    const QString text = m_findEdit->text();
+    return QRegularExpression(s_findRegex ? text : QRegularExpression::escape(text),
+                              s_findMatchCase ? QRegularExpression::NoPatternOption : QRegularExpression::CaseInsensitiveOption);
+}
+
+void TerminalView::refreshFindMarks()
+{
+    if (!m_findBar || !m_findBar->isVisible())
+        return;
+    m_hasMatch = false;
+
+    const QRegularExpression regex = findPattern();
+    const bool usable = !m_findEdit->text().isEmpty() && regex.isValid();
+    if (!m_hexMode)
+        m_display->setSearchHighlight(usable ? regex : QRegularExpression());
+
+    if (m_findEdit->text().isEmpty()) {
+        m_findCountTimer->stop();
+        m_findStatusLabel->clear();
+    } else if (!regex.isValid()) {
+        m_findCountTimer->stop();
+        m_findStatusLabel->setText(QStringLiteral("Invalid pattern"));
+    } else {
+        m_findCountTimer->start();
+    }
+}
+
+// "3 of 17" once a match is selected, "17 matches" before that. Counted
+// block by block over the whole scrollback, the same way HistorySearch
+// reads it (a match across two blocks is missed: one in ten thousand lines).
+void TerminalView::updateFindCount()
+{
+    if (!m_findBar || !m_findBar->isVisible() || m_hexMode || m_findEdit->text().isEmpty())
+        return;
+    const QRegularExpression regex = findPattern();
+    if (!regex.isValid())
+        return;
+
+    Konsole::Emulation *emulation = m_session->emulation();
+    const int lineCount = emulation->lineCount();
+    if (lineCount > kMaxLinesToCount) {
+        m_findStatusLabel->clear();
+        return;
+    }
+
+    int total = 0;
+    int before = 0; // matches that start before the selected one
+    constexpr int kBlock = 10000;
+    for (int first = 0; first < lineCount; first += kBlock) {
+        const int last = qMin(first + kBlock, lineCount) - 1;
+        QString text;
+        QTextStream stream(&text);
+        Konsole::PlainTextDecoder decoder;
+        decoder.begin(&stream);
+        decoder.setRecordLinePositions(true);
+        emulation->writeToStream(&decoder, first, last);
+        decoder.end();
+
+        // Where the selected match starts in this block's text, if it is in it or after it.
+        qsizetype selectedAt = -1;
+        if (m_hasMatch) {
+            const QList<int> positions = decoder.linePositions();
+            if (m_matchStartLine > last)
+                selectedAt = text.size();
+            else if (m_matchStartLine >= first && m_matchStartLine - first < positions.size())
+                selectedAt = positions.at(m_matchStartLine - first) + m_matchStartColumn;
+        }
+
+        QRegularExpressionMatchIterator matches = regex.globalMatch(text);
+        while (matches.hasNext()) {
+            const QRegularExpressionMatch match = matches.next();
+            if (match.capturedLength() == 0)
+                continue;
+            ++total;
+            if (match.capturedStart() < selectedAt)
+                ++before;
+        }
+    }
+
+    if (total == 0)
+        m_findStatusLabel->setText(QStringLiteral("No matches"));
+    else if (m_hasMatch)
+        m_findStatusLabel->setText(QStringLiteral("%1 of %2").arg(qMin(before + 1, total)).arg(total));
+    else
+        m_findStatusLabel->setText(total == 1 ? QStringLiteral("1 match") : QStringLiteral("%1 matches").arg(total));
+}
+
 void TerminalView::performSearch(bool forwards)
 {
     if (!m_findBar || m_findEdit->text().isEmpty())
         return;
 
-    const QRegularExpression regex(m_findEdit->text(), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression regex = findPattern();
     if (!regex.isValid()) {
         m_findStatusLabel->setText(QStringLiteral("Invalid pattern"));
         return;
@@ -1048,11 +1489,13 @@ void TerminalView::performSearch(bool forwards)
 
         window->setTrackOutput(false);
         window->scrollTo(sl);
-        window->setSelectionStart(sc, sl, false);
-        window->setSelectionEnd(ec, el);
+        // The match is in lines of the whole buffer, the window's selection in
+        // lines of what it shows (it adds its own first line back).
+        window->setSelectionStart(sc, sl - window->currentLine(), false);
+        window->setSelectionEnd(ec, el - window->currentLine());
         window->notifyOutputChanged();
 
-        m_findStatusLabel->setText(QString());
+        updateFindCount();
     });
     connect(search, &HistorySearch::noMatchFound, this, [this] {
         m_hasMatch = false;
@@ -1062,10 +1505,78 @@ void TerminalView::performSearch(bool forwards)
     search->deleteLater();
 }
 
-void TerminalView::startLogging(const QString &path, bool includeTimestamps)
+QString TerminalView::expandLogPath(const QString &pattern, const ConnectionProfile &profile)
+{
+    if (!pattern.contains(QLatin1Char('%')))
+        return pattern;
+
+    QString host;
+    switch (profile.type) {
+    case ConnectionProfile::Type::Serial: host = profile.serial.portName; break;
+    case ConnectionProfile::Type::Telnet: host = profile.telnetHost; break;
+    case ConnectionProfile::Type::Ssh: host = profile.ssh.host; break;
+    case ConnectionProfile::Type::Local: host = QStringLiteral("local"); break;
+    case ConnectionProfile::Type::Vnc: host = profile.vnc.host; break;
+    case ConnectionProfile::Type::Rdp: host = profile.rdp.host; break;
+    }
+    // Only what can be part of a file name on every system.
+    auto safe = [](QString text) {
+        static const QString forbidden = QStringLiteral("\\/:*?\"<>|");
+        for (QChar &c : text) {
+            if (forbidden.contains(c) || c.unicode() < 0x20)
+                c = QLatin1Char('_');
+        }
+        return text.trimmed();
+    };
+
+    const QDateTime now = QDateTime::currentDateTime();
+    QString result;
+    for (int i = 0; i < pattern.size(); ++i) {
+        const QChar c = pattern.at(i);
+        if (c != QLatin1Char('%') || i + 1 >= pattern.size()) {
+            result += c;
+            continue;
+        }
+        const QChar what = pattern.at(++i);
+        switch (what.unicode()) {
+        case 'D': result += now.toString(QStringLiteral("yyyy-MM-dd")); break;
+        case 'T': result += now.toString(QStringLiteral("HHmmss")); break;
+        case 'H': result += safe(host); break;
+        case 'N': result += safe(profile.name); break;
+        case '%': result += QLatin1Char('%'); break;
+        default: // not a placeholder: left as typed
+            result += c;
+            result += what;
+            break;
+        }
+    }
+    return result;
+}
+
+void TerminalView::rotateLogIfNeeded()
+{
+    if (m_logMaxBytes <= 0 || !m_logFile || m_logFile->size() < m_logMaxBytes)
+        return;
+
+    // <file> -> <file>.1 -> ... -> <file>.5, the oldest dropped.
+    constexpr int kKept = 5;
+    const QString path = m_logFile->fileName();
+    m_logFile->close();
+    QFile::remove(QStringLiteral("%1.%2").arg(path).arg(kKept));
+    for (int n = kKept - 1; n >= 1; --n)
+        QFile::rename(QStringLiteral("%1.%2").arg(path).arg(n), QStringLiteral("%1.%2").arg(path).arg(n + 1));
+    QFile::rename(path, path + QStringLiteral(".1"));
+    if (!m_logFile->open(QIODevice::WriteOnly | QIODevice::Append))
+        stopLogging(); // nowhere left to write
+}
+
+void TerminalView::startLogging(const QString &path, bool includeTimestamps, qint64 maxBytes)
 {
     stopLogging();
+    m_logMaxBytes = maxBytes;
 
+    // A pattern may name a folder that isn't there yet (logs/%D/...).
+    QDir().mkpath(QFileInfo(path).absolutePath());
     auto *file = new QFile(path, this);
     if (!file->open(QIODevice::WriteOnly | QIODevice::Append)) {
         delete file;
@@ -1084,6 +1595,11 @@ void TerminalView::stopLogging()
 
 void TerminalView::onDataForLogging(const QByteArray &data)
 {
+    if (!m_logFile)
+        return;
+
+    // Between two chunks, so that a chunk is never split across files.
+    rotateLogIfNeeded();
     if (!m_logFile)
         return;
 
@@ -1168,6 +1684,33 @@ void TerminalView::updateStatusBar(Transport::State state)
         text = state == Transport::State::Disconnected ? QStringLiteral("local - shell exited") : QStringLiteral("local - %1").arg(stateText);
         break;
     }
+
+    // A padlock while a VNC session runs inside TLS (VNC is otherwise in the clear).
+    bool encrypted = false;
+    if (m_vncMode && state == Transport::State::Connected) {
+        if (auto *vnc = qobject_cast<VncTransport *>(m_transport))
+            encrypted = vnc->client()->isEncrypted();
+    }
+    if (encrypted && m_statusLockLabel->pixmap().isNull()) {
+        const qreal dpr = devicePixelRatioF();
+        QPixmap lock(qRound(10 * dpr), qRound(12 * dpr));
+        lock.setDevicePixelRatio(dpr);
+        lock.fill(Qt::transparent);
+        QPainter p(&lock);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QColor color(0x2e, 0x9e, 0x5b);
+        p.setPen(QPen(color, 1.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawArc(QRectF(2.5, 1, 5, 7), 0, 180 * 16); // the shackle
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        p.drawRoundedRect(QRectF(1, 5, 8, 6.5), 1.2, 1.2); // the body
+        p.end();
+        m_statusLockLabel->setPixmap(lock);
+    }
+    m_statusLockLabel->setVisible(encrypted);
+    if (encrypted)
+        text += QStringLiteral(" (encrypted)");
 
     m_statusIconLabel->setPixmap(StateIcon::icon(state).pixmap(10, 10));
     m_statusTextLabel->setText(text);

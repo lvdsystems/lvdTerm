@@ -293,7 +293,7 @@ public:
   CharacterColor fgColor, bgColor;
   quint16 startPos;
   quint16 hyperlinkId = 0;
-  quint8 rendition;
+  quint16 rendition;
 };
 
 class CompactHistoryBlock

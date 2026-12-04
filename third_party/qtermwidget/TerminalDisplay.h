@@ -22,10 +22,12 @@
 #define TERMINALDISPLAY_H
 
 // Qt
+#include <QRegularExpression>
 #include <QColor>
 #include <QPointer>
 #include <QScrollBar>
 #include <QString>
+#include <vector>
 
 // Konsole
 #include "Filter.h"
@@ -379,6 +381,21 @@ public:
      * as bold. Defaults to true.
      */
     void setBoldIntense(bool value) { _boldIntense = value; }
+
+    /**
+     * Whether the font may join characters into ligatures ("->" as an arrow).
+     * Off by default: a terminal keeps every character in its own cell.
+     */
+    void setLigatures(bool enabled);
+
+    // lvdterm: marks every match of `pattern` in the lines on screen (the
+    // find bar's "highlight all"). An empty pattern removes the marks.
+    void setSearchHighlight(const QRegularExpression &pattern);
+
+    // lvdterm: the link (URL or e-mail address found by a filter of the
+    // filterChain()) under a position in this widget, or an empty string.
+    QString linkAt(const QPoint &position) const;
+    bool ligatures() const { return _ligatures; }
     /**
      * Returns true if characters with intense colors are rendered in bold.
      */
@@ -669,8 +686,6 @@ private:
 
     // -- Drawing helpers --
 
-    // determine the width of this text
-    int textWidth(int startColumn, int length, int line) const;
     // determine the area that encloses this series of characters
     QRect calculateTextArea(int topLeftX, int topLeftY, int startColumn, int line, int length,
                             const QTransform &textScale);
@@ -682,7 +697,7 @@ private:
     // draws a section of text, all the text in this section
     // has a common color and style
     void drawTextFragment(QPainter& painter, const QRect& rect,
-                          const std::wstring& text, const Character* style, bool tooWide);
+                          const std::u32string& text, const Character* style);
     // draws the background for a text fragment
     // if useOpacitySetting is true then the color's alpha value will be set to
     // the display's transparency (set with setOpacity()), otherwise the background
@@ -693,12 +708,15 @@ private:
     void drawCursor(QPainter& painter, const QRect& rect , const QColor& foregroundColor,
                                        const QColor& backgroundColor , bool& invertColors);
     // draws the characters or line graphics in a text fragment
-    void drawCharacters(QPainter& painter, const QRect& rect,  const std::wstring& text,
-                                           const Character* style, bool invertCharacterColor,
-                                           bool tooWide = false);
+    void drawCharacters(QPainter& painter, const QRect& rect,  const std::u32string& text,
+                                           const Character* style, bool invertCharacterColor);
+    bool isPlainChar(char16_t c) const;
+    // draws text with each character placed on the cell grid
+    void drawGridText(QPainter& painter, const QRect& rect, const QString& str,
+                      const int* cols, int cells, int baseline);
     // draws a string of line graphics
     void drawLineCharString(QPainter& painter, int x, int y,
-                            const std::wstring& str, const Character* attributes) const;
+                            const std::u32string& str, const Character* attributes) const;
 
     // draws the preedit string for input methods
     void drawInputMethodPreeditString(QPainter& painter , const QRect& rect);
@@ -753,7 +771,7 @@ private:
     bool handleShortcutOverrideEvent(QKeyEvent* event);
 
     bool isLineChar(Character c) const;
-    bool isLineCharString(const std::wstring& string) const;
+    bool isLineCharString(const std::u32string& string) const;
 
     void hideStaleMouse() const; // conditionally hides the mouse cursor
 
@@ -767,12 +785,21 @@ private:
 
     QGridLayout* _gridLayout;
 
-    bool _fixedFont; // has fixed pitch
-    bool _fixedFont_original; // used only in textWidth()
     int  _fontHeight;     // height
     int  _fontWidth;     // width
     int  _fontAscent;     // ascend
     bool _boldIntense;   // Whether intense colors should be rendered with bold font
+    bool _boldFits;      // the bold face is as wide as the regular one, so it can be used
+    bool _ligatures;     // let the font join characters (off: liga/clig/calt/dlig disabled)
+    QRegularExpression _searchHighlight; // lvdterm: see setSearchHighlight()
+    void paintSearchHighlight(QPainter &paint);
+    qreal _charAdvance;  // the font's real (fractional) advance of a character
+    qreal _letterSpacing; // added to the text font so that the advance is exactly _fontWidth
+    int _pieceLimit;     // most characters drawn in one piece (see fontChange())
+    mutable std::vector<quint8> _plainChars; // per character: 0 unknown, 1 plain, 2 not (see isPlainChar())
+    // for the fragment drawContents() is drawing: the cell, counted from the
+    // fragment's first, of each character of its text (see drawCharacters())
+    std::vector<int> _runColumns;
     int  _drawTextAdditionHeight;   // additional height to prevent font trancation
     bool _drawTextTestFlag;         // indicate it is a testing or not
 
@@ -886,7 +913,7 @@ private:
 
     struct InputMethodData
     {
-        std::wstring preeditString;
+        std::u32string preeditString;
         QRect previousPreeditRect;
     };
     InputMethodData _inputMethodData;

@@ -23,6 +23,8 @@ class QLabel;
 class QVBoxLayout;
 class QLineEdit;
 class QPushButton;
+class QToolButton;
+class QRegularExpression;
 class QTimer;
 class QFile;
 class QMimeData;
@@ -78,6 +80,37 @@ public:
     bool reconfigure(Transport *transport, TransportFactory recreate, std::optional<SshConnectionSettings> sshSettings,
                      std::optional<ConnectionProfile> sessionSnapshot);
     bool canRespawn() const { return m_transport->state() != Transport::State::Connecting; }
+
+    // "Disconnect": closes the connection and leaves the pane as it is, with
+    // its output and a Reconnect button - no automatic reconnect follows.
+    bool canDisconnect() const { return m_transport->state() == Transport::State::Connected; }
+    void disconnectFromHost();
+    // "Reconnect": a fresh connection with the same settings, keeping the
+    // pane's output. No-op while a connection attempt is in progress.
+    bool canReconnect() const { return m_transport->state() != Transport::State::Connecting; }
+    void reconnect() { doReconnectNow(); }
+
+    // The link (URL, e-mail address) shown at a global position, or "".
+    QString linkAt(const QPoint &globalPos) const;
+    static void openLink(const QString &link); // in the browser / mail program; http(s), ftp and mailto only
+    // A marker in the status strip while what is typed here also goes to
+    // the tab's other panes (MainWindow does the sending).
+    void setBroadcastMarker(bool on);
+
+    // The pane's transport, for what only MainWindow's pane menu needs of
+    // it (a serial port's control lines). Not to be kept: a reconnect
+    // replaces it.
+    Transport *transport() const { return m_transport; }
+
+    // Remote desktop panes (VNC, RDP) only; no-ops elsewhere.
+    void sendCtrlAltDel();
+    bool remoteScaleToFit() const;        // false = actual size
+    void setRemoteScaleToFit(bool fit);
+
+    // One step bigger (+1) or smaller (-1), or back to the normal size (0).
+    // A pane whose connection has its own font size changes only itself;
+    // the others change the size in Settings, and with it each other.
+    void zoom(int direction);
     void setAutoReconnectEnabled(bool enabled) { m_autoReconnect = enabled; }
     bool autoReconnectEnabled() const { return m_autoReconnect; }
 
@@ -113,7 +146,12 @@ public:
     // no-op (silently) if the file can't be opened. includeTimestamps
     // prefixes each line with "[HH:mm:ss.zzz] " as it's written - see
     // onDataForLogging().
-    void startLogging(const QString &path, bool includeTimestamps = false);
+    // maxBytes > 0: past that size the file is moved aside (see
+    // ConnectionProfile::logMaxSizeMb) and a new one started.
+    void startLogging(const QString &path, bool includeTimestamps = false, qint64 maxBytes = 0);
+    // A saved connection's log file name with its placeholders filled in:
+    // %D date, %T time, %H host (or serial port), %N the connection's name.
+    static QString expandLogPath(const QString &pattern, const ConnectionProfile &profile);
     void stopLogging();
 
     Transport::State transportState() const { return m_transport->state(); }
@@ -158,6 +196,16 @@ signals:
     // panes, nor for the first few seconds after connecting (login banner
     // and prompt) - see MainWindow's tab activity halo.
     void outputActivity();
+    // The remote program set a window title (OSC 0/2). Never empty.
+    void remoteTitleChanged(const QString &title);
+    // The user typed or pasted this into the terminal (already sent to this
+    // pane's connection) - for "send input to all panes".
+    void userInput(const QByteArray &data);
+    // The remote program rang the bell (at most twice a second).
+    void bellRang();
+    // The buttons at the right of the title strip.
+    void splitRequested(Qt::Orientation orientation);
+    void closeRequested();
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -188,6 +236,7 @@ private:
     void hideDropIndicator();
     void finishPaneDrop(QDropEvent *event, const QPoint &posInThis); // posInThis: in this widget's coordinates
     QWidget *m_statusBarWidget = nullptr;
+    QWidget *m_statusButtons = nullptr; // clear, split, close - hidden while the pane is too narrow for them
     QWidget *m_dropIndicator = nullptr; // translucent highlight of where the drop would land
     QPoint m_dragPressPos;
     bool m_dragArmed = false; // left button went down on the status strip, drag not yet started
@@ -198,7 +247,13 @@ private:
 
     void hookTransportSignals();
     void replaceTransport(Transport *newTransport);
-    void applyAppearance(); // font + color scheme, from AppSettings
+    void applyAppearance(); // font + color scheme, from AppSettings and the connection's own
+    void applyBehaviour();  // scrollback size + paste confirmation, from AppSettings
+    QString colorSchemeName() const; // the connection's own, else the one in Settings
+    int m_ownFontSize = 0;           // points; 0 = follow Settings (see zoom())
+    bool m_userDisconnected = false; // disconnectFromHost(): no automatic reconnect
+    QElapsedTimer m_lastBell;
+    int m_zoomWheelDelta = 0; // Ctrl+wheel angle not yet turned into a zoom step
 
     void onStateChanged(Transport::State state);
     void scheduleReconnect();
@@ -213,6 +268,9 @@ private:
 
     void ensureFindBar();
     void performSearch(bool forwards);
+    QRegularExpression findPattern() const; // what the find bar asks for; invalid if the text isn't a valid regex
+    void refreshFindMarks();                // highlight + match count, after the text or an option changed
+    void updateFindCount();
     void closeFindBar();
     void onDataForLogging(const QByteArray &data);
     void updateStatusBar(Transport::State state);
@@ -263,6 +321,9 @@ private:
     QWidget *m_findBar = nullptr;
     QLineEdit *m_findEdit = nullptr;
     QLabel *m_findStatusLabel = nullptr;
+    QToolButton *m_findCaseButton = nullptr;
+    QToolButton *m_findRegexButton = nullptr;
+    QTimer *m_findCountTimer = nullptr; // counting waits for a pause in the typing
     bool m_hasMatch = false;
     int m_matchStartColumn = 0;
     int m_matchStartLine = 0;
@@ -272,12 +333,16 @@ private:
     QFile *m_logFile = nullptr;
     bool m_logIncludeTimestamps = false;
     bool m_logAtLineStart = true; // next byte written begins a fresh line - see onDataForLogging()
+    qint64 m_logMaxBytes = 0;     // 0 = no rotation
+    void rotateLogIfNeeded();
 
     // Always visible (unlike m_findBar), a thin strip at the top of the
     // pane showing this pane's own live connection state - see
     // updateStatusBar()/StateIcon.h.
     QLabel *m_statusIconLabel = nullptr;
     QLabel *m_statusTextLabel = nullptr;
+    QLabel *m_statusLockLabel = nullptr; // a padlock, shown while a VNC session is encrypted
+    QLabel *m_statusBroadcastLabel = nullptr; // "input to all panes"
 
     // True for the duration of one in-progress mouse-driven selection (see
     // TerminalDisplay::isBusySelecting) - gates the auto-copy-on-select

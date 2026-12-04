@@ -13,7 +13,12 @@
 
 #include <mutex>
 
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QFormLayout>
+#include <QLabel>
+#include <QLineEdit>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMetaObject>
@@ -78,22 +83,114 @@ QString hostKeyTypeMask(int libssh2HostkeyType, int *outKnownhostKeyBit)
     }
 }
 
-void keyboardInteractiveCallback(const char * /*name*/, int /*name_len*/, const char * /*instruction*/, int /*instruction_len*/,
-                                  int num_prompts, const LIBSSH2_USERAUTH_KBDINT_PROMPT * /*prompts*/,
-                                  LIBSSH2_USERAUTH_KBDINT_RESPONSE *responses, void **abstract)
+// What keyboardInteractiveCallback() works with, reached through the
+// session's "abstract" pointer for the duration of one authenticate().
+struct KeyboardInteractiveContext
 {
-    const auto *password = static_cast<const QString *>(*abstract);
-    const QByteArray passwordUtf8 = password->toUtf8();
+    QString password;          // the one on hand, possibly empty
+    QString host;
+    QString user;
+    QObject *promptTarget = nullptr;
+    bool passwordGiven = false; // the password has answered a question already
+    bool cancelled = false;     // the user dismissed a prompt
+};
+
+void keyboardInteractiveCallback(const char *name, int name_len, const char *instruction, int instruction_len, int num_prompts,
+                                  const LIBSSH2_USERAUTH_KBDINT_PROMPT *prompts, LIBSSH2_USERAUTH_KBDINT_RESPONSE *responses, void **abstract)
+{
+    auto *context = static_cast<KeyboardInteractiveContext *>(*abstract);
+    if (!context || num_prompts <= 0)
+        return;
+
+    QStringList questions;
+    QList<bool> echo;
+    for (int i = 0; i < num_prompts; ++i) {
+        questions << QString::fromUtf8(reinterpret_cast<const char *>(prompts[i].text), static_cast<int>(prompts[i].length));
+        echo << (prompts[i].echo != 0);
+    }
+
+    QStringList answers;
+    // A lone hidden "Password:" is the server asking, its own way, for what
+    // we already have - once. Asked again, the password was wrong (or it
+    // is a second factor that merely looks like one): the user answers.
+    const bool passwordQuestion = num_prompts == 1 && !echo.first() && questions.first().contains(QLatin1String("assword"), Qt::CaseInsensitive);
+    if ((passwordQuestion && !context->passwordGiven && !context->password.isEmpty()) || !context->promptTarget) {
+        for (int i = 0; i < num_prompts; ++i)
+            answers << context->password;
+        context->passwordGiven = true;
+    } else if (!context->cancelled) {
+        SshKeyboardAnswers result;
+        const QString title = QStringLiteral("%1@%2").arg(context->user, context->host);
+        QString text = QString::fromUtf8(instruction, instruction_len).trimmed();
+        const QString heading = QString::fromUtf8(name, name_len).trimmed();
+        if (!heading.isEmpty())
+            text = text.isEmpty() ? heading : heading + QLatin1Char('\n') + text;
+        const bool invoked = QMetaObject::invokeMethod(context->promptTarget, "answerKeyboardInteractive", Qt::BlockingQueuedConnection,
+                                                       Q_RETURN_ARG(SshKeyboardAnswers, result), Q_ARG(QString, title), Q_ARG(QString, text),
+                                                       Q_ARG(QStringList, questions), Q_ARG(QList<bool>, echo));
+        if (!invoked) {
+            // A target that can't ask: the old behaviour, the password for everything.
+            for (int i = 0; i < num_prompts; ++i)
+                answers << context->password;
+        } else if (!result.accepted) {
+            context->cancelled = true;
+        } else {
+            answers = result.answers;
+        }
+    }
 
     for (int i = 0; i < num_prompts; ++i) {
-        responses[i].text = static_cast<char *>(malloc(static_cast<size_t>(passwordUtf8.size())));
+        const QByteArray answer = answers.value(i).toUtf8();
+        responses[i].text = static_cast<char *>(malloc(static_cast<size_t>(qMax<qsizetype>(1, answer.size()))));
         if (responses[i].text) {
-            memcpy(responses[i].text, passwordUtf8.constData(), static_cast<size_t>(passwordUtf8.size()));
-            responses[i].length = static_cast<unsigned int>(passwordUtf8.size());
+            memcpy(responses[i].text, answer.constData(), static_cast<size_t>(answer.size()));
+            responses[i].length = static_cast<unsigned int>(answer.size());
         } else {
             responses[i].length = 0;
         }
     }
+}
+
+// Every identity the running agent holds, until one is accepted.
+bool authenticateWithAgent(LIBSSH2_SESSION *session, const QByteArray &user, QString *problem)
+{
+    LIBSSH2_AGENT *agent = libssh2_agent_init(session);
+    if (!agent) {
+        *problem = QStringLiteral("could not set up the SSH agent client");
+        return false;
+    }
+    bool ok = false;
+    if (libssh2_agent_connect(agent) != 0) {
+#ifdef _WIN32
+        *problem = QStringLiteral("no SSH agent is running (the OpenSSH Authentication Agent service, or Pageant)");
+#else
+        *problem = QStringLiteral("no SSH agent is running (SSH_AUTH_SOCK is not set, or nothing answers on it)");
+#endif
+    } else {
+        if (libssh2_agent_list_identities(agent) != 0) {
+            *problem = QStringLiteral("the SSH agent did not list its keys");
+        } else {
+            int tried = 0;
+            struct libssh2_agent_publickey *identity = nullptr;
+            while (libssh2_agent_get_identity(agent, &identity, identity) == 0) {
+                ++tried;
+                if (libssh2_agent_userauth(agent, user.constData(), identity) == 0) {
+                    ok = true;
+                    break;
+                }
+                if (libssh2_userauth_authenticated(session)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok)
+                *problem = tried == 0 ? QStringLiteral("the SSH agent holds no keys")
+                                      : QStringLiteral("the server accepted none of the SSH agent's %1 key(s)").arg(tried);
+        }
+        libssh2_agent_disconnect(agent);
+    }
+    libssh2_agent_free(agent);
+    return ok;
 }
 } // namespace
 
@@ -107,30 +204,14 @@ QString knownHostsPath()
     return dir + QStringLiteral("/known_hosts");
 }
 
-#ifdef _WIN32
+static libssh2_socket_t connectToAddress(const struct addrinfo *address, bool *timedOut); // per platform, below
 
-libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error)
+// Resolves the host and connects to the first of its addresses that
+// answers, IPv6 or IPv4, in the order the system gives them ("localhost"
+// is ::1 before 127.0.0.1 on Windows; a server listening on only one of
+// the two is still reached).
+static libssh2_socket_t connectToFirstAddress(const QString &host, quint16 port, QString *error)
 {
-    // Once per process and never undone. Winsock is reference counted, and when
-    // the count reaches zero every socket in the process dies - including other
-    // panes' live connections, which is what a per-connection WSACleanup() did.
-    static const bool winsockStarted = [] {
-        WSADATA wsaData;
-        return WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
-    }();
-    if (!winsockStarted) {
-        if (error)
-            *error = QStringLiteral("WSAStartup failed");
-        return LIBSSH2_INVALID_SOCKET;
-    }
-
-    const libssh2_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == LIBSSH2_INVALID_SOCKET) {
-        if (error)
-            *error = QStringLiteral("Could not create socket");
-        return LIBSSH2_INVALID_SOCKET;
-    }
-
     struct addrinfo hints = {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -142,9 +223,42 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
     if (getaddrinfo(hostUtf8.constData(), portUtf8.constData(), &hints, &result) != 0 || !result) {
         if (error)
             *error = QStringLiteral("Could not resolve host: %1").arg(host);
-        closesocket(sock);
         return LIBSSH2_INVALID_SOCKET;
     }
+
+    libssh2_socket_t sock = LIBSSH2_INVALID_SOCKET;
+    bool anyTimedOut = false;
+    int tried = 0;
+    constexpr int kMaxAddresses = 4; // each may take the full connect timeout
+    for (const struct addrinfo *address = result; address && tried < kMaxAddresses; address = address->ai_next) {
+        if (address->ai_family != AF_INET && address->ai_family != AF_INET6)
+            continue;
+        ++tried;
+        bool timedOut = false;
+        sock = connectToAddress(address, &timedOut);
+        if (sock != LIBSSH2_INVALID_SOCKET)
+            break;
+        anyTimedOut = anyTimedOut || timedOut;
+    }
+    freeaddrinfo(result);
+
+    if (sock == LIBSSH2_INVALID_SOCKET && error) {
+        *error = anyTimedOut ? QStringLiteral("Connection to %1:%2 timed out").arg(host).arg(port)
+                             : QStringLiteral("Could not connect to %1:%2").arg(host).arg(port);
+    }
+    return sock;
+}
+
+#ifdef _WIN32
+
+// One address of the host: a socket of its family, connected within a
+// bounded time, or LIBSSH2_INVALID_SOCKET (*timedOut tells why).
+static libssh2_socket_t connectToAddress(const struct addrinfo *address, bool *timedOut)
+{
+    *timedOut = false;
+    const libssh2_socket_t sock = socket(address->ai_family, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == LIBSSH2_INVALID_SOCKET)
+        return LIBSSH2_INVALID_SOCKET;
 
     // Non-blocking connect with an explicit, bounded timeout. A plain
     // blocking ::connect() here can take the OS's own (long, and not
@@ -168,12 +282,8 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
 
     // Qualified: a class using this helper is typically a QObject, whose
     // own connect() would otherwise shadow winsock's ::connect() here.
-    int rc = ::connect(sock, result->ai_addr, static_cast<int>(result->ai_addrlen));
-    freeaddrinfo(result);
-
+    const int rc = ::connect(sock, address->ai_addr, static_cast<int>(address->ai_addrlen));
     if (rc != 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
-        if (error)
-            *error = QStringLiteral("Could not connect to %1:%2").arg(host).arg(port);
         closesocket(sock);
         return LIBSSH2_INVALID_SOCKET;
     }
@@ -196,10 +306,7 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
         // at the fd_sets themselves.
         const int selectResult = select(0, nullptr, &writefds, &exceptfds, &timeout);
         if (selectResult <= 0 || FD_ISSET(sock, &exceptfds)) {
-            if (error) {
-                *error = selectResult == 0 ? QStringLiteral("Connection to %1:%2 timed out").arg(host).arg(port)
-                                            : QStringLiteral("Could not connect to %1:%2").arg(host).arg(port);
-            }
+            *timedOut = selectResult == 0;
             closesocket(sock);
             return LIBSSH2_INVALID_SOCKET;
         }
@@ -227,6 +334,24 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
     return sock;
 }
 
+libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error)
+{
+    // Once per process and never undone. Winsock is reference counted, and when
+    // the count reaches zero every socket in the process dies - including other
+    // panes' live connections, which is what a per-connection WSACleanup() did.
+    static const bool winsockStarted = [] {
+        WSADATA wsaData;
+        return WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
+    }();
+    if (!winsockStarted) {
+        if (error)
+            *error = QStringLiteral("WSAStartup failed");
+        return LIBSSH2_INVALID_SOCKET;
+    }
+
+    return connectToFirstAddress(host, port, error);
+}
+
 void clearSocketTimeouts(libssh2_socket_t socket)
 {
     DWORD noTimeout = 0;
@@ -242,46 +367,24 @@ void closeSocket(libssh2_socket_t socket)
 
 #else // POSIX (Linux)
 
-libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error)
+// One address of the host - see the Windows branch above for the full
+// story of the bounded, non-blocking connect.
+static libssh2_socket_t connectToAddress(const struct addrinfo *address, bool *timedOut)
 {
-    // No WSAStartup/WSACleanup equivalent needed - POSIX sockets have no
-    // per-process init/refcounting step.
-    const libssh2_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == LIBSSH2_INVALID_SOCKET) {
-        if (error)
-            *error = QStringLiteral("Could not create socket");
+    *timedOut = false;
+    const libssh2_socket_t sock = socket(address->ai_family, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == LIBSSH2_INVALID_SOCKET)
         return LIBSSH2_INVALID_SOCKET;
-    }
 
-    struct addrinfo hints = {};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
-    struct addrinfo *result = nullptr;
-    const QByteArray hostUtf8 = host.toUtf8();
-    const QByteArray portUtf8 = QByteArray::number(port);
-    if (getaddrinfo(hostUtf8.constData(), portUtf8.constData(), &hints, &result) != 0 || !result) {
-        if (error)
-            *error = QStringLiteral("Could not resolve host: %1").arg(host);
-        close(sock);
-        return LIBSSH2_INVALID_SOCKET;
-    }
-
-    // Non-blocking connect with an explicit, bounded timeout - see the
-    // Windows branch above for the full story (a real crash this fixes).
     // O_NONBLOCK is read-modify-write on POSIX, not a single ioctl call.
     const int flags = fcntl(sock, F_GETFL, 0);
     fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 
-    int rc = ::connect(sock, result->ai_addr, result->ai_addrlen);
-    freeaddrinfo(result);
+    const int rc = ::connect(sock, address->ai_addr, address->ai_addrlen);
 
     // EINPROGRESS, not EWOULDBLOCK: POSIX's non-blocking-connect-in-
     // progress errno differs from Windows's WSAEWOULDBLOCK.
     if (rc != 0 && errno != EINPROGRESS) {
-        if (error)
-            *error = QStringLiteral("Could not connect to %1:%2").arg(host).arg(port);
         close(sock);
         return LIBSSH2_INVALID_SOCKET;
     }
@@ -300,11 +403,14 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
         // argument (highest fd + 1) - passing 0 here would silently
         // watch no descriptors at all.
         const int selectResult = select(sock + 1, nullptr, &writefds, &exceptfds, &timeout);
-        if (selectResult <= 0 || FD_ISSET(sock, &exceptfds)) {
-            if (error) {
-                *error = selectResult == 0 ? QStringLiteral("Connection to %1:%2 timed out").arg(host).arg(port)
-                                            : QStringLiteral("Could not connect to %1:%2").arg(host).arg(port);
-            }
+        // A refused connection also makes the socket "writable" here: the
+        // outcome is in SO_ERROR.
+        int socketError = 0;
+        socklen_t length = sizeof(socketError);
+        if (selectResult > 0)
+            getsockopt(sock, SOL_SOCKET, SO_ERROR, &socketError, &length);
+        if (selectResult <= 0 || FD_ISSET(sock, &exceptfds) || socketError != 0) {
+            *timedOut = selectResult == 0;
             close(sock);
             return LIBSSH2_INVALID_SOCKET;
         }
@@ -322,6 +428,13 @@ libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &socketTimeout, sizeof(socketTimeout));
 
     return sock;
+}
+
+libssh2_socket_t connectSocket(const QString &host, quint16 port, QString *error)
+{
+    // No WSAStartup/WSACleanup equivalent needed - POSIX sockets have no
+    // per-process init/refcounting step.
+    return connectToFirstAddress(host, port, error);
 }
 
 void clearSocketTimeouts(libssh2_socket_t socket)
@@ -432,8 +545,49 @@ bool handshakeAndVerifyHostKey(LIBSSH2_SESSION *session, libssh2_socket_t socket
     return true;
 }
 
-bool authenticate(LIBSSH2_SESSION *session, const SshConnectionSettings &settings, QString *error)
+SshKeyboardAnswers askKeyboardInteractive(QWidget *parent, const QString &title, const QString &instruction, const QStringList &questions,
+                                          const QList<bool> &echo)
 {
+    QDialog dialog(parent);
+    dialog.setWindowTitle(QStringLiteral("SSH Authentication - %1").arg(title));
+    auto *form = new QFormLayout(&dialog);
+    if (!instruction.isEmpty()) {
+        auto *label = new QLabel(instruction, &dialog);
+        label->setWordWrap(true);
+        label->setTextFormat(Qt::PlainText); // it comes from the server
+        form->addRow(label);
+    }
+    QList<QLineEdit *> edits;
+    for (int i = 0; i < questions.size(); ++i) {
+        auto *edit = new QLineEdit(&dialog);
+        if (!echo.value(i, false))
+            edit->setEchoMode(QLineEdit::Password);
+        edit->setMinimumWidth(220);
+        auto *label = new QLabel(questions.at(i).trimmed(), &dialog);
+        label->setTextFormat(Qt::PlainText);
+        form->addRow(label, edit);
+        edits << edit;
+    }
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    if (!edits.isEmpty())
+        edits.first()->setFocus();
+
+    SshKeyboardAnswers result;
+    result.accepted = dialog.exec() == QDialog::Accepted;
+    if (result.accepted) {
+        for (const QLineEdit *edit : edits)
+            result.answers << edit->text();
+    }
+    return result;
+}
+
+bool authenticate(LIBSSH2_SESSION *session, const SshConnectionSettings &settings, QString *error, QObject *promptTarget, bool *cancelled)
+{
+    if (cancelled)
+        *cancelled = false;
     // settings.promptForUsername/promptForPassword are resolved into
     // concrete values earlier, before this is ever called - see
     // SshCredentialDialog::resolve() and its call sites - never here:
@@ -443,30 +597,68 @@ bool authenticate(LIBSSH2_SESSION *session, const SshConnectionSettings &setting
     // twice for the one thing the user typed once.
     const QByteArray user = settings.username.toUtf8();
 
-    bool ok = false;
-    if (settings.authMethod == SshConnectionSettings::AuthMethod::PublicKey) {
+    // What the server takes for this user (also how "none" is tried: a
+    // server that wants nothing has us in already).
+    const char *offered = libssh2_userauth_list(session, user.constData(), static_cast<unsigned int>(user.size()));
+    const QByteArray methods = offered ? QByteArray(offered) : QByteArray();
+    bool ok = libssh2_userauth_authenticated(session) != 0;
+
+    QString agentProblem;
+    if (ok) {
+        // nothing to do
+    } else if (settings.authMethod == SshConnectionSettings::AuthMethod::PublicKey) {
         ok = libssh2_userauth_publickey_fromfile(session, user.constData(), nullptr, settings.privateKeyPath.toUtf8().constData(),
                                                   settings.passphrase.toUtf8().constData())
             == 0;
-    } else {
+    } else if (settings.authMethod == SshConnectionSettings::AuthMethod::Agent) {
+        ok = authenticateWithAgent(session, user, &agentProblem);
+    } else if (methods.isEmpty() || methods.contains("password")) {
         ok = libssh2_userauth_password(session, user.constData(), settings.password.toUtf8().constData()) == 0;
     }
+    // A key or password that was taken but is not enough on its own (the
+    // server wants a second step) counts as "not yet", not as a failure.
+    ok = ok && libssh2_userauth_authenticated(session) != 0;
 
-    // Common in practice: servers with password auth disabled but a
-    // password-only keyboard-interactive prompt enabled instead. If we
-    // have a password on hand, it's worth one more try before giving up.
-    // (keyboardInteractiveCallback() cannot handle anything beyond
-    // simple password-style prompts - no OTP/2FA support.)
-    if (!ok && !settings.password.isEmpty()) {
-        *libssh2_session_abstract(session) = const_cast<QString *>(&settings.password);
-        ok = libssh2_userauth_keyboard_interactive(session, user.constData(), &keyboardInteractiveCallback) == 0;
+    // Keyboard-interactive: the server asks questions of its own - the
+    // password under another name (servers with plain password auth
+    // turned off), or a second factor such as a verification code.
+    bool userCancelled = false;
+    bool serverAsks = methods.contains("keyboard-interactive");
+    if (!ok && !serverAsks && !methods.isEmpty()) {
+        // A server that wants several steps lists only the next one: ask
+        // again now that the first (a key, say) has been taken.
+        const char *next = libssh2_userauth_list(session, user.constData(), static_cast<unsigned int>(user.size()));
+        serverAsks = next && QByteArray(next).contains("keyboard-interactive");
+    }
+    if (!ok && (serverAsks || (methods.isEmpty() && !settings.password.isEmpty()))
+        && (promptTarget || !settings.password.isEmpty())) {
+        KeyboardInteractiveContext context;
+        context.password = settings.password;
+        context.host = settings.host;
+        context.user = settings.username;
+        context.promptTarget = promptTarget;
+        void **abstract = libssh2_session_abstract(session);
+        void *previous = *abstract;
+        *abstract = &context;
+        ok = libssh2_userauth_keyboard_interactive(session, user.constData(), &keyboardInteractiveCallback) == 0
+            && libssh2_userauth_authenticated(session) != 0;
+        *abstract = previous;
+        userCancelled = context.cancelled;
     }
 
     if (!ok) {
         char *errmsg = nullptr;
         libssh2_session_last_error(session, &errmsg, nullptr, 0);
-        if (error)
-            *error = QStringLiteral("Authentication failed: %1").arg(QString::fromUtf8(errmsg ? errmsg : "unknown error"));
+        if (cancelled)
+            *cancelled = userCancelled;
+        if (error) {
+            if (userCancelled)
+                *error = QStringLiteral("Cancelled");
+            else if (!agentProblem.isEmpty())
+                *error = QStringLiteral("Authentication failed: %1").arg(agentProblem);
+            else
+                *error = QStringLiteral("Authentication failed: %1").arg(QString::fromUtf8(errmsg ? errmsg : "unknown error"));
+        }
     }
 
     return ok;

@@ -9,6 +9,8 @@ constexpr auto kThemeKey = "appearance/theme";
 constexpr auto kColorSchemeKey = "appearance/colorScheme";
 constexpr auto kFontFamilyKey = "appearance/fontFamily";
 constexpr auto kFontPointSizeKey = "appearance/fontPointSize";
+constexpr auto kFontLigaturesKey = "appearance/fontLigatures";
+constexpr auto kLineSpacingKey = "appearance/lineSpacing";
 constexpr auto kKeyboardProfileKey = "terminal/keyboardProfile";
 constexpr auto kActivePaneColorKey = "panes/activeColor";
 constexpr auto kInactivePaneColorKey = "panes/inactiveColor";
@@ -97,6 +99,60 @@ void AppSettings::setTerminalFont(const QFont &font)
 {
     m_settings.setValue(QLatin1String(kFontFamilyKey), font.family());
     m_settings.setValue(QLatin1String(kFontPointSizeKey), font.pointSize());
+    emit terminalAppearanceChanged();
+}
+
+QString AppSettings::terminalFontFamily() const
+{
+    return m_settings.value(QLatin1String(kFontFamilyKey), defaultFontFamily()).toString();
+}
+
+void AppSettings::setTerminalFontFamily(const QString &family)
+{
+    if (family == terminalFontFamily())
+        return;
+    m_settings.setValue(QLatin1String(kFontFamilyKey), family);
+    emit terminalAppearanceChanged();
+}
+
+void AppSettings::setTerminalFontSize(int pointSize)
+{
+    if (pointSize == terminalFont().pointSize())
+        return;
+    m_settings.setValue(QLatin1String(kFontPointSizeKey), pointSize);
+    emit terminalAppearanceChanged();
+}
+
+void AppSettings::zoomTerminalFont(int direction)
+{
+    const int size = direction == 0 ? kDefaultFontPointSize : terminalFont().pointSize() + (direction > 0 ? 1 : -1);
+    setTerminalFontSize(qBound(kMinFontSize, size, kMaxFontSize));
+}
+
+bool AppSettings::terminalLigatures() const
+{
+    return m_settings.value(QLatin1String(kFontLigaturesKey), false).toBool();
+}
+
+void AppSettings::setTerminalLigatures(bool enabled)
+{
+    if (enabled == terminalLigatures())
+        return;
+    m_settings.setValue(QLatin1String(kFontLigaturesKey), enabled);
+    emit terminalAppearanceChanged();
+}
+
+int AppSettings::terminalLineSpacing() const
+{
+    return qBound(0, m_settings.value(QLatin1String(kLineSpacingKey), 0).toInt(), kMaxLineSpacing);
+}
+
+void AppSettings::setTerminalLineSpacing(int pixels)
+{
+    pixels = qBound(0, pixels, kMaxLineSpacing);
+    if (pixels == terminalLineSpacing())
+        return;
+    m_settings.setValue(QLatin1String(kLineSpacingKey), pixels);
     emit terminalAppearanceChanged();
 }
 
@@ -222,4 +278,102 @@ void AppSettings::setTabActivityIndicator(bool enabled)
         return;
     m_settings.setValue(QLatin1String(kTabActivityKey), enabled);
     emit tabActivityIndicatorChanged(enabled);
+}
+
+static const char kRecentConnectionsKey[] = "connections/recent";
+static const char kCollapsedFoldersKey[] = "connections/collapsedFolders";
+
+QStringList AppSettings::recentConnections() const
+{
+    return m_settings.value(QLatin1String(kRecentConnectionsKey)).toStringList();
+}
+
+void AppSettings::noteConnectionUsed(const QString &id)
+{
+    if (id.isEmpty())
+        return;
+    QStringList recent = recentConnections();
+    if (!recent.isEmpty() && recent.first() == id)
+        return;
+    recent.removeAll(id);
+    recent.prepend(id);
+    while (recent.size() > kMaxRecentConnections)
+        recent.removeLast();
+    m_settings.setValue(QLatin1String(kRecentConnectionsKey), recent);
+    emit connectionTreeStateChanged();
+}
+
+QStringList AppSettings::collapsedConnectionFolders() const
+{
+    return m_settings.value(QLatin1String(kCollapsedFoldersKey)).toStringList();
+}
+
+void AppSettings::setConnectionFolderCollapsed(const QString &path, bool collapsed)
+{
+    QStringList folders = collapsedConnectionFolders();
+    if (folders.contains(path) == collapsed)
+        return;
+    if (collapsed)
+        folders.append(path);
+    else
+        folders.removeAll(path);
+    m_settings.setValue(QLatin1String(kCollapsedFoldersKey), folders);
+    emit connectionTreeStateChanged();
+}
+
+static const char kScrollbackKey[] = "terminal/scrollbackLines";
+static const char kConfirmPasteKey[] = "terminal/confirmMultilinePaste";
+static const char kBellKey[] = "terminal/bell";
+static const char kTabTitleFromProgramKey[] = "tabs/titleFromProgram";
+
+int AppSettings::scrollbackLines() const
+{
+    return qBound(kMinScrollbackLines, m_settings.value(QLatin1String(kScrollbackKey), kDefaultScrollbackLines).toInt(), kMaxScrollbackLines);
+}
+
+void AppSettings::setScrollbackLines(int lines)
+{
+    lines = qBound(kMinScrollbackLines, lines, kMaxScrollbackLines);
+    if (lines == scrollbackLines())
+        return;
+    m_settings.setValue(QLatin1String(kScrollbackKey), lines);
+    emit terminalBehaviourChanged();
+}
+
+bool AppSettings::confirmMultilinePaste() const
+{
+    return m_settings.value(QLatin1String(kConfirmPasteKey), true).toBool();
+}
+
+void AppSettings::setConfirmMultilinePaste(bool enabled)
+{
+    if (enabled == confirmMultilinePaste())
+        return;
+    m_settings.setValue(QLatin1String(kConfirmPasteKey), enabled);
+    emit terminalBehaviourChanged();
+}
+
+AppSettings::BellAction AppSettings::bellAction() const
+{
+    const QString value = m_settings.value(QLatin1String(kBellKey), QStringLiteral("flash")).toString();
+    if (value == QLatin1String("none"))
+        return BellAction::Nothing;
+    return value == QLatin1String("sound") ? BellAction::FlashAndSound : BellAction::Flash;
+}
+
+void AppSettings::setBellAction(BellAction action)
+{
+    m_settings.setValue(QLatin1String(kBellKey), action == BellAction::Nothing         ? QStringLiteral("none")
+                                                 : action == BellAction::FlashAndSound ? QStringLiteral("sound")
+                                                                                       : QStringLiteral("flash"));
+}
+
+bool AppSettings::tabTitleFromProgram() const
+{
+    return m_settings.value(QLatin1String(kTabTitleFromProgramKey), false).toBool();
+}
+
+void AppSettings::setTabTitleFromProgram(bool enabled)
+{
+    m_settings.setValue(QLatin1String(kTabTitleFromProgramKey), enabled);
 }

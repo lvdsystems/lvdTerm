@@ -2,6 +2,7 @@
 
 #include <QMetaType>
 #include <QString>
+#include <QStringList>
 
 // Plain value type describing how to open an SSH connection. Mirrors
 // SerialPortSettings/the telnet host+port pair: doubles as the persisted
@@ -12,6 +13,7 @@ struct SshConnectionSettings
     {
         Password,
         PublicKey,
+        Agent, // the keys held by a running SSH agent (OpenSSH agent / Pageant on Windows, ssh-agent elsewhere)
     };
 
     QString host;
@@ -64,3 +66,12 @@ struct SshCredentialPrompt
     QString value;
 };
 Q_DECLARE_METATYPE(SshCredentialPrompt)
+
+// The user's answers to a server's keyboard-interactive questions (a
+// verification code, a password...), one per question, in order.
+struct SshKeyboardAnswers
+{
+    bool accepted = false;
+    QStringList answers;
+};
+Q_DECLARE_METATYPE(SshKeyboardAnswers)

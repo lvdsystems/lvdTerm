@@ -33,6 +33,7 @@ private:
 
     QRadioButton *m_passwordRadio = nullptr;
     QRadioButton *m_keyRadio = nullptr;
+    QRadioButton *m_agentRadio = nullptr;
     QStackedWidget *m_authStack = nullptr;
 
     QLineEdit *m_passwordEdit = nullptr;

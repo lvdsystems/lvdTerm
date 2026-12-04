@@ -4,7 +4,9 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QFileDialog>
+#include <QClipboard>
 #include <QInputDialog>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
@@ -37,6 +39,7 @@
 #include "ui/SerialConnectDialog.h"
 #include "ui/SettingsDialog.h"
 #include "core/AppSettings.h"
+#include "core/CommandLine.h"
 #include "ui/PaneSplitter.h"
 #include "ui/SftpDock.h"
 #include "ui/SftpFileEditor.h"
@@ -86,6 +89,14 @@ public:
 
 QList<MainWindow *> MainWindow::s_windows;
 bool MainWindow::s_quitting = false;
+
+namespace
+{
+// Set on a tab's panes once the user has renamed the tab by hand.
+const char *const kTabRenamedProperty = "lvdTabRenamed";
+// Set on a tab's panes while input is sent to all of them.
+const char *const kBroadcastProperty = "lvdBroadcastInput";
+} // namespace
 
 MainWindow::MainWindow(MainWindow *primary)
     : QMainWindow(nullptr)
@@ -176,6 +187,10 @@ void MainWindow::closeEvent(QCloseEvent *event)
         }
     }
 
+    // What gets saved below is the window as it is outside full screen.
+    if (m_fullScreen)
+        setFullScreenMode(false);
+
     // Open SFTP file editors with unsaved changes get asked first (they're
     // separate windows owned by this one, so they'd otherwise just vanish
     // with it). Cancelling any of them cancels quitting.
@@ -258,6 +273,12 @@ void MainWindow::createMenus()
 
     connectionMenu->addSeparator();
 
+    QAction *reconnectAllAction = connectionMenu->addAction(QStringLiteral("Reconnect &All"));
+    reconnectAllAction->setToolTip(QStringLiteral("Reconnect every pane that has lost its connection"));
+    connect(reconnectAllAction, &QAction::triggered, this, &MainWindow::reconnectAll);
+    registerCommand(QStringLiteral("connection.reconnectAll"), reconnectAllAction);
+    connectionMenu->addSeparator();
+
     m_closeTabAction = connectionMenu->addAction(QStringLiteral("&Close Pane / Tab"));
     registerCommand(QStringLiteral("connection.closeTab"), m_closeTabAction);
     connect(m_closeTabAction, &QAction::triggered, this, &MainWindow::confirmCloseActivePane);
@@ -331,6 +352,59 @@ void MainWindow::createMenus()
     QMenu *viewMenu = menuBar()->addMenu(QStringLiteral("&View"));
     viewMenu->addAction(m_connectionDock->toggleViewAction());
     viewMenu->addAction(m_sftpDock->toggleViewAction());
+    viewMenu->addSeparator();
+    m_fullScreenAction = viewMenu->addAction(QStringLiteral("&Full Screen"));
+    m_fullScreenAction->setCheckable(true);
+    connect(m_fullScreenAction, &QAction::triggered, this, [this](bool on) { setFullScreenMode(on); });
+    registerCommand(QStringLiteral("view.fullScreen"), m_fullScreenAction);
+    viewMenu->addSeparator();
+
+    // Zoom: the terminal font size, for every terminal (the same setting as
+    // Settings > Font size). Ctrl+wheel over a terminal does the same.
+    struct ZoomCommand
+    {
+        const char *id;
+        const char *text;
+        int direction;
+    };
+    for (const ZoomCommand &zoom : {ZoomCommand{"terminal.zoomIn", "Zoom &In", 1}, ZoomCommand{"terminal.zoomOut", "Zoom &Out", -1},
+                                    ZoomCommand{"terminal.zoomReset", "&Reset Zoom", 0}}) {
+        QAction *action = viewMenu->addAction(QString::fromLatin1(zoom.text));
+        registerCommand(QString::fromLatin1(zoom.id), action);
+        connect(action, &QAction::triggered, this, [this, direction = zoom.direction] { zoomTerminal(direction); });
+    }
+    // "Ctrl++" as well as "Ctrl+=": on most layouts + needs Shift, on the numeric pad it does not.
+    auto *zoomInAlternative = new QAction(this);
+    zoomInAlternative->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Plus), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Plus)});
+    connect(zoomInAlternative, &QAction::triggered, this, [this] {
+        if (!ShortcutManager::instance().sequence(QStringLiteral("terminal.zoomIn")).isEmpty())
+            zoomTerminal(1);
+    });
+    addAction(zoomInAlternative);
+
+    // Tabs and panes from the keyboard. Not in a menu (like Split): they are
+    // only useful as keys, which the Keyboard Shortcuts page lists and changes.
+    auto addKeyCommand = [this](const QString &id, const QString &text, std::function<void()> run) {
+        auto *action = new QAction(text, this);
+        registerCommand(id, action);
+        connect(action, &QAction::triggered, this, std::move(run));
+    };
+    addKeyCommand(QStringLiteral("tab.next"), QStringLiteral("Next Tab"), [this] {
+        if (m_tabs->count() > 1)
+            goToTab((m_tabs->currentIndex() + 1) % m_tabs->count());
+    });
+    addKeyCommand(QStringLiteral("tab.previous"), QStringLiteral("Previous Tab"), [this] {
+        if (m_tabs->count() > 1)
+            goToTab((m_tabs->currentIndex() + m_tabs->count() - 1) % m_tabs->count());
+    });
+    for (int n = 1; n <= 9; ++n) {
+        addKeyCommand(QStringLiteral("tab.%1").arg(n), n == 9 ? QStringLiteral("Go to the Last Tab") : QStringLiteral("Go to Tab %1").arg(n),
+                      [this, n] { goToTab(n == 9 ? -1 : n - 1); });
+    }
+    addKeyCommand(QStringLiteral("pane.focusLeft"), QStringLiteral("Focus the Pane on the Left"), [this] { focusNeighbourPane(Qt::LeftArrow); });
+    addKeyCommand(QStringLiteral("pane.focusRight"), QStringLiteral("Focus the Pane on the Right"), [this] { focusNeighbourPane(Qt::RightArrow); });
+    addKeyCommand(QStringLiteral("pane.focusUp"), QStringLiteral("Focus the Pane Above"), [this] { focusNeighbourPane(Qt::UpArrow); });
+    addKeyCommand(QStringLiteral("pane.focusDown"), QStringLiteral("Focus the Pane Below"), [this] { focusNeighbourPane(Qt::DownArrow); });
 
     // A menu-bar entry of its own that opens the dialog directly (no
     // dropdown with a single item in it).
@@ -361,6 +435,70 @@ void MainWindow::createMenus()
         AboutDialog dialog(this);
         dialog.exec();
     });
+}
+
+void MainWindow::goToTab(int index)
+{
+    if (index < 0)
+        index = m_tabs->count() - 1;
+    if (index < 0 || index >= m_tabs->count())
+        return;
+    m_tabs->setCurrentIndex(index);
+    // keep typing where the user was in that tab
+    const QVector<TerminalView *> views = collectViews(m_tabs->widget(index));
+    if (!views.isEmpty())
+        (views.contains(m_activeView) ? m_activeView : views.first())->setFocus();
+}
+
+void MainWindow::focusNeighbourPane(Qt::ArrowType direction)
+{
+    TerminalView *current = currentActiveView();
+    QWidget *tab = m_tabs->currentWidget();
+    if (!current || !tab)
+        return;
+
+    // The pane that starts where this one ends in that direction and lines up
+    // with it best (the largest shared edge; the nearest one on a tie).
+    const QRect from(current->mapTo(tab, QPoint(0, 0)), current->size());
+    TerminalView *best = nullptr;
+    int bestOverlap = 0;
+    int bestDistance = 0;
+    for (TerminalView *view : collectViews(tab)) {
+        if (view == current)
+            continue;
+        const QRect to(view->mapTo(tab, QPoint(0, 0)), view->size());
+        int distance = 0;
+        int overlap = 0;
+        const int overlapX = qMin(from.right(), to.right()) - qMax(from.left(), to.left());
+        const int overlapY = qMin(from.bottom(), to.bottom()) - qMax(from.top(), to.top());
+        switch (direction) {
+        case Qt::LeftArrow:
+            distance = from.left() - to.right();
+            overlap = overlapY;
+            break;
+        case Qt::RightArrow:
+            distance = to.left() - from.right();
+            overlap = overlapY;
+            break;
+        case Qt::UpArrow:
+            distance = from.top() - to.bottom();
+            overlap = overlapX;
+            break;
+        default:
+            distance = to.top() - from.bottom();
+            overlap = overlapX;
+            break;
+        }
+        if (distance < 0 || overlap <= 0)
+            continue;
+        if (!best || distance < bestDistance || (distance == bestDistance && overlap > bestOverlap)) {
+            best = view;
+            bestDistance = distance;
+            bestOverlap = overlap;
+        }
+    }
+    if (best)
+        best->setFocus();
 }
 
 void MainWindow::registerCommand(const QString &id, QAction *action, bool terminalOnly)
@@ -561,7 +699,9 @@ std::optional<MainWindow::NewConnectionResult> MainWindow::runVncDialog()
     snapshot.name = title;
     snapshot.vnc = settings;
 
-    NewConnectionResult result{new VncTransport(settings), title, [settings] { return new VncTransport(settings); }};
+    // A password typed at the prompt is kept for this pane's reconnects.
+    const auto remembered = std::make_shared<VncTransport::Remembered>();
+    NewConnectionResult result{new VncTransport(settings, remembered), title, [settings, remembered] { return new VncTransport(settings, remembered); }};
     result.snapshot = snapshot;
     return result;
 }
@@ -633,7 +773,9 @@ std::optional<MainWindow::NewConnectionResult> MainWindow::resultForProfile(cons
     }
     case ConnectionProfile::Type::Vnc: {
         const VncConnectionSettings s = profile.vnc;
-        NewConnectionResult result{new VncTransport(s), profile.name, [s] { return new VncTransport(s); }, profile.autoReconnect};
+        const auto remembered = std::make_shared<VncTransport::Remembered>();
+        NewConnectionResult result{new VncTransport(s, remembered), profile.name, [s, remembered] { return new VncTransport(s, remembered); },
+                                   profile.autoReconnect};
         result.snapshot = profile;
         return result;
     }
@@ -677,10 +819,40 @@ void MainWindow::newVncConnection()
         addTerminalTab(*result);
 }
 
+void MainWindow::openFromCommandLine(const CommandLine::Request &request)
+{
+    QStringList problems = request.errors;
+
+    for (const QString &name : request.profileNames) {
+        bool ambiguous = false;
+        const ConnectionProfile *profile = CommandLine::findProfile(m_profileStore->profiles(), name, &ambiguous);
+        if (!profile) {
+            problems << QStringLiteral("No saved connection is called \"%1\"").arg(name);
+            continue;
+        }
+        if (ambiguous)
+            problems << QStringLiteral("Several saved connections are called \"%1\": opened the first (give folder/name to choose)").arg(name);
+        openProfile(ConnectionProfile(*profile)); // a copy: opening may change the store
+    }
+
+    // Not saved connections: nothing to note as recently used.
+    for (const ConnectionProfile &profile : request.connections) {
+        if (auto result = resultForProfile(profile))
+            addTerminalTab(*result);
+    }
+
+    if (!problems.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("lvdterm"),
+                             QStringLiteral("%1\n\nlvdterm --help lists what the command line can open.").arg(problems.join(QLatin1Char('\n'))));
+    }
+}
+
 void MainWindow::openProfile(const ConnectionProfile &profile)
 {
-    if (auto result = resultForProfile(profile))
+    if (auto result = resultForProfile(profile)) {
+        AppSettings::instance().noteConnectionUsed(profile.id.toString());
         addTerminalTab(*result);
+    }
 }
 
 TerminalView *MainWindow::makeView(const NewConnectionResult &result)
@@ -729,6 +901,22 @@ void MainWindow::wireView(TerminalView *view)
             m_sftpDock->connectionUp(*view->sshSettings());
     });
     connect(view, &TerminalView::outputActivity, this, [this, view] { onViewOutput(view); });
+    connect(view, &TerminalView::remoteTitleChanged, this, [this, view](const QString &title) { onViewTitle(view, title); });
+    connect(view, &TerminalView::bellRang, this, [this, view] { onViewBell(view); });
+    // The buttons of the pane's title strip.
+    connect(view, &TerminalView::splitRequested, this, [this, view](Qt::Orientation orientation) {
+        m_activeView = view;
+        view->setFocus();
+        splitActivePane(orientation);
+    });
+    // Deferred a turn: closing deletes the view whose button is still handling the click.
+    connect(view, &TerminalView::closeRequested, this, [this, view] {
+        QTimer::singleShot(0, this, [this, view = QPointer<TerminalView>(view)] {
+            if (view)
+                confirmClosePane(view);
+        });
+    });
+    connect(view, &TerminalView::userInput, this, [this, view](const QByteArray &data) { onViewInput(view, data); });
     connect(view, &TerminalView::sshSettingsChanged, this, [this, view] {
         if (view == currentActiveView())
             m_sftpDock->setActiveConnection(view->sshSettings());
@@ -755,11 +943,69 @@ void MainWindow::showPaneContextMenu(TerminalView *view, const QPoint &globalPos
         return keys.isEmpty() ? text : text + QLatin1Char('\t') + keys.toString(QKeySequence::NativeText);
     };
 
-    if (!view->isHexMode()) {
+    // A link under the mouse (Ctrl+click opens it too).
+    if (const QString link = view->linkAt(globalPos); !link.isEmpty()) {
+        connect(menu.addAction(link.contains(QLatin1String("://")) || !link.contains(QLatin1Char('@')) ? QStringLiteral("Open Link")
+                                                                                                         : QStringLiteral("Send Email To...")),
+                &QAction::triggered, this, [link] { TerminalView::openLink(link); });
+        connect(menu.addAction(QStringLiteral("Copy Link Address")), &QAction::triggered, this, [link] { QApplication::clipboard()->setText(link); });
+        menu.addSeparator();
+    }
+
+    if (view->isVncMode() || view->isRdpMode()) {
+        // A remote desktop: its keys all go to the remote machine, so what
+        // would be shortcuts are here.
+        connect(menu.addAction(QStringLiteral("Send Ctrl+Alt+Del")), &QAction::triggered, view, &TerminalView::sendCtrlAltDel);
+        QAction *fit = menu.addAction(QStringLiteral("Fit to Pane"));
+        fit->setCheckable(true);
+        fit->setChecked(view->remoteScaleToFit());
+        connect(fit, &QAction::triggered, view, [view] { view->setRemoteScaleToFit(true); });
+        QAction *actual = menu.addAction(QStringLiteral("Actual Size"));
+        actual->setCheckable(true);
+        actual->setChecked(!view->remoteScaleToFit());
+        connect(actual, &QAction::triggered, view, [view] { view->setRemoteScaleToFit(false); });
+        QAction *full = menu.addAction(m_fullScreen ? QStringLiteral("Leave Full Screen") : hinted(QStringLiteral("Full Screen"), QStringLiteral("view.fullScreen")));
+        connect(full, &QAction::triggered, this, [this] { setFullScreenMode(!m_fullScreen); });
+        menu.addSeparator();
+    } else if (!view->isHexMode()) {
         connect(menu.addAction(hinted(QStringLiteral("Copy"), QStringLiteral("terminal.copy"))), &QAction::triggered, view, &TerminalView::copySelection);
         connect(menu.addAction(hinted(QStringLiteral("Paste"), QStringLiteral("terminal.paste"))), &QAction::triggered, view, &TerminalView::pasteFromClipboard);
         menu.addSeparator();
     }
+
+    // A serial port's control lines and break.
+    if (auto *serial = qobject_cast<SerialTransport *>(view->transport()); serial && view->transportState() == Transport::State::Connected) {
+        const QPointer<SerialTransport> port(serial);
+        connect(menu.addAction(QStringLiteral("Send Break")), &QAction::triggered, this, [port] {
+            if (port)
+                port->sendBreak();
+        });
+        QAction *dtr = menu.addAction(QStringLiteral("DTR"));
+        dtr->setCheckable(true);
+        dtr->setChecked(serial->dtr());
+        connect(dtr, &QAction::triggered, this, [port](bool on) {
+            if (port)
+                port->setDtr(on);
+        });
+        QAction *rts = menu.addAction(QStringLiteral("RTS"));
+        rts->setCheckable(true);
+        rts->setChecked(serial->rts());
+        rts->setEnabled(serial->rtsIsOurs());
+        connect(rts, &QAction::triggered, this, [port](bool on) {
+            if (port)
+                port->setRts(on);
+        });
+        menu.addSeparator();
+    }
+
+    // Disconnect leaves the pane and its output where they are, with a
+    // Reconnect button; Reconnect keeps the output too (Respawn clears it).
+    QAction *disconnectAction = menu.addAction(QStringLiteral("Disconnect"));
+    disconnectAction->setEnabled(view->canDisconnect());
+    connect(disconnectAction, &QAction::triggered, view, &TerminalView::disconnectFromHost);
+    QAction *reconnectAction = menu.addAction(QStringLiteral("Reconnect"));
+    reconnectAction->setEnabled(view->canReconnect());
+    connect(reconnectAction, &QAction::triggered, view, &TerminalView::reconnect);
 
     // Both rebuild this pane's Transport, which isn't safe mid-connect (see
     // TerminalView::doReconnectNow()), so they're greyed out meanwhile.
@@ -797,6 +1043,17 @@ void MainWindow::showPaneContextMenu(TerminalView *view, const QPoint &globalPos
             [this] { splitActivePane(Qt::Horizontal); });
     connect(menu.addAction(hinted(QStringLiteral("Split Vertically"), QStringLiteral("pane.splitDown"))), &QAction::triggered, this,
             [this] { splitActivePane(Qt::Vertical); });
+
+    if (multiplePanes) {
+        QAction *broadcast = menu.addAction(QStringLiteral("Send Input to All Panes"));
+        broadcast->setCheckable(true);
+        broadcast->setChecked(tabBroadcasts(root));
+        broadcast->setToolTip(QStringLiteral("What you type in one pane of this tab goes to all its terminal panes"));
+        connect(broadcast, &QAction::triggered, this, [this, root = QPointer<QWidget>(root)](bool on) {
+            if (root)
+                setTabBroadcasts(root, on);
+        });
+    }
 
     menu.addSeparator();
 
@@ -1126,7 +1383,18 @@ void MainWindow::splitActivePane(Qt::Orientation orientation)
                                                     existing->sessionSnapshot()});
     });
     connect(picker, &SplitPicker::profileChosen, this, [this, splitter, picker](const ConnectionProfile &profile) {
-        if (auto result = resultForProfile(profile))
+        if (auto result = resultForProfile(profile)) {
+            // Before the picker goes: noting it rebuilds the picker's tree.
+            AppSettings::instance().noteConnectionUsed(profile.id.toString());
+            finishSplitWithResult(splitter, picker, *result);
+        }
+    });
+    connect(picker, &SplitPicker::newVncRequested, this, [this, splitter, picker] {
+        if (auto result = runVncDialog())
+            finishSplitWithResult(splitter, picker, *result);
+    });
+    connect(picker, &SplitPicker::newRdpRequested, this, [this, splitter, picker] {
+        if (auto result = runRdpDialog())
             finishSplitWithResult(splitter, picker, *result);
     });
     connect(picker, &SplitPicker::newSerialRequested, this, [this, splitter, picker] {
@@ -1330,8 +1598,169 @@ void MainWindow::renameTab(int index)
     bool ok = false;
     const QString newName =
         QInputDialog::getText(this, QStringLiteral("Rename Tab"), QStringLiteral("Tab name:"), QLineEdit::Normal, m_tabs->tabText(index), &ok);
-    if (ok && !newName.isEmpty())
+    if (ok && !newName.isEmpty()) {
         m_tabs->setTabText(index, newName);
+        // A name the user chose stays: the remote program's title no longer
+        // replaces it (see onViewTitle()).
+        for (TerminalView *view : collectViews(m_tabs->widget(index)))
+            view->setProperty(kTabRenamedProperty, true);
+    }
+}
+
+void MainWindow::onViewTitle(TerminalView *view, const QString &title)
+{
+    if (!AppSettings::instance().tabTitleFromProgram())
+        return;
+    QWidget *root = tabRootOf(view);
+    if (!root)
+        return;
+    const QVector<TerminalView *> views = collectViews(root);
+    for (const TerminalView *other : views) {
+        if (other->property(kTabRenamedProperty).toBool())
+            return;
+    }
+    // With several panes in the tab, the one being worked in names it.
+    TerminalView *active = m_activeView;
+    if (view != (views.contains(active) ? active : views.first()))
+        return;
+
+    QString text = title;
+    if (text.size() > 48)
+        text = text.left(47) + QChar(0x2026);
+    text.replace(QLatin1Char('&'), QLatin1String("&&")); // not a mnemonic
+    const int index = m_tabs->indexOf(root);
+    m_tabs->setTabText(index, text);
+    m_tabs->setTabToolTip(index, title);
+}
+
+void MainWindow::onViewBell(TerminalView *view)
+{
+    const AppSettings::BellAction action = AppSettings::instance().bellAction();
+    if (action == AppSettings::BellAction::Nothing)
+        return;
+
+    // The tab's halo, unless the user is looking at it; the taskbar entry
+    // when the whole window is in the background.
+    QWidget *root = tabRootOf(view);
+    const bool looking = root && root == m_tabs->currentWidget() && isActiveWindow() && !isMinimized();
+    if (root && !looking && !view->hasUnseenOutput()) {
+        view->setUnseenOutput(true);
+        updateTabIcon(root);
+    }
+    if (!isActiveWindow())
+        QApplication::alert(this);
+    if (action == AppSettings::BellAction::FlashAndSound)
+        QApplication::beep();
+}
+
+void MainWindow::setFullScreenMode(bool on)
+{
+    if (on == m_fullScreen)
+        return;
+    m_fullScreen = on;
+    m_fullScreenAction->setChecked(on);
+
+    if (on) {
+        m_stateBeforeFullScreen = saveState();
+        m_maximizedBeforeFullScreen = isMaximized();
+        // Zero height rather than hidden: the shortcuts of a hidden menu
+        // bar's actions stop working.
+        menuBar()->setMaximumHeight(0);
+        statusBar()->hide();
+        m_tabs->tabBar()->hide();
+        m_connectionDock->hide();
+        m_sftpDock->hide();
+        showFullScreen();
+
+        const QKeySequence keys = ShortcutManager::instance().sequence(QStringLiteral("view.fullScreen"));
+        auto *hint = new QLabel(QStringLiteral("Full screen - %1 leaves it")
+                                    .arg(keys.isEmpty() ? QStringLiteral("the pane menu") : keys.toString(QKeySequence::NativeText)),
+                                this);
+        hint->setStyleSheet(QStringLiteral("background-color: rgba(20, 20, 20, 225); color: white; padding: 6px 12px; border-radius: 6px;"));
+        hint->setAttribute(Qt::WA_TransparentForMouseEvents);
+        hint->adjustSize();
+        hint->move((width() - hint->width()) / 2, 24);
+        hint->show();
+        hint->raise();
+        QTimer::singleShot(0, hint, [this, hint] { hint->move((width() - hint->width()) / 2, 24); }); // once the window has its full size
+        QTimer::singleShot(3500, hint, &QObject::deleteLater);
+    } else {
+        menuBar()->setMaximumHeight(QWIDGETSIZE_MAX);
+        statusBar()->show();
+        m_tabs->tabBar()->show();
+        if (m_maximizedBeforeFullScreen)
+            showMaximized();
+        else
+            showNormal();
+        restoreState(m_stateBeforeFullScreen); // the docks, where and as they were
+    }
+
+    if (TerminalView *view = currentActiveView())
+        view->setFocus();
+}
+
+bool MainWindow::tabBroadcasts(QWidget *root) const
+{
+    if (!root)
+        return false;
+    for (const TerminalView *view : collectViews(root)) {
+        if (view->property(kBroadcastProperty).toBool())
+            return true;
+    }
+    return false;
+}
+
+void MainWindow::setTabBroadcasts(QWidget *root, bool on)
+{
+    for (TerminalView *view : collectViews(root)) {
+        view->setProperty(kBroadcastProperty, on);
+        view->setBroadcastMarker(on);
+    }
+}
+
+void MainWindow::onViewInput(TerminalView *view, const QByteArray &data)
+{
+    QWidget *root = tabRootOf(view);
+    if (!tabBroadcasts(root))
+        return;
+    const QVector<TerminalView *> views = collectViews(root);
+    for (TerminalView *other : views) {
+        // A pane added since (a split) joins in.
+        if (!other->property(kBroadcastProperty).toBool()) {
+            other->setProperty(kBroadcastProperty, true);
+            other->setBroadcastMarker(true);
+        }
+        if (other != view && !other->isHexMode() && !other->isVncMode() && !other->isRdpMode())
+            other->sendBytes(data);
+    }
+    // Down to one pane: there is no "all" left.
+    if (views.size() < 2)
+        setTabBroadcasts(root, false);
+}
+
+void MainWindow::zoomTerminal(int direction)
+{
+    if (TerminalView *view = currentActiveView())
+        view->zoom(direction);
+    else
+        AppSettings::instance().zoomTerminalFont(direction);
+}
+
+void MainWindow::reconnectAll()
+{
+    int count = 0;
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        for (TerminalView *view : collectViews(m_tabs->widget(i))) {
+            const Transport::State state = view->transportState();
+            if (state == Transport::State::Disconnected || state == Transport::State::Error) {
+                view->reconnect();
+                ++count;
+            }
+        }
+    }
+    statusBar()->showMessage(count == 0 ? QStringLiteral("No pane has lost its connection.")
+                                        : QStringLiteral("Reconnecting %1 pane(s)...").arg(count),
+                             4000);
 }
 
 void MainWindow::showTabContextMenu(const QPoint &pos)

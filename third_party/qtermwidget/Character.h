@@ -72,10 +72,10 @@ public:
    * @param _b The color used to draw the character's background.
    * @param _r A set of rendition flags which specify how this character is to be drawn.
    */
-  inline Character(quint16 _c = ' ',
+  inline Character(char32_t _c = U' ',
             CharacterColor  _f = CharacterColor(COLOR_SPACE_DEFAULT,DEFAULT_FORE_COLOR),
             CharacterColor  _b = CharacterColor(COLOR_SPACE_DEFAULT,DEFAULT_BACK_COLOR),
-            quint8  _r = DEFAULT_RENDITION,
+            quint16 _r = DEFAULT_RENDITION,
             quint16 _hyperlinkId = 0)
        : character(_c), rendition(_r), foregroundColor(_f), backgroundColor(_b), hyperlinkId(_hyperlinkId) {}
 
@@ -84,10 +84,10 @@ public:
    * RE_EXTENDED_CHAR character is a hash code which can be used to look up the unicode
    * character sequence in the ExtendedCharTable used to create the sequence.
    */
-  wchar_t character;
+  char32_t character;
 
   /** A combination of RENDITION flags which specify options for drawing the character. */
-  quint8  rendition;
+  quint16 rendition; // 16 bits: the RE_ flags go up to bit 10
 
   /** The foreground color used to draw this character. */
   CharacterColor  foregroundColor;
@@ -130,7 +130,7 @@ public:
 
   inline bool isLineChar() const
   {
-      return (rendition & RE_EXTENDED_CHAR) ? false : ((character & 0xFF80) == 0x2500);
+      return (rendition & RE_EXTENDED_CHAR) ? false : (character >= 0x2500 && character <= 0x259F); // box drawing and block elements
   }
 
   inline bool isSpace() const

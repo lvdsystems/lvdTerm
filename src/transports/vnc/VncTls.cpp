@@ -18,7 +18,7 @@ X509 *peerCertificate(SSL *ssl)
 #endif
 }
 
-QString nameLine(X509_NAME *name)
+QString nameLine(const X509_NAME *name) // const: what OpenSSL 4's getters return
 {
     if (!name)
         return QString();

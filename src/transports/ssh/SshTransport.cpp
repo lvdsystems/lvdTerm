@@ -4,6 +4,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 
+#include "SshConnectHelper.h"
 #include "SshWorker.h"
 #include "core/ThreadReaper.h"
 #include "ui/PromptParent.h"
@@ -73,6 +74,12 @@ bool SshTransport::confirmHostKey(const QString &message)
 {
     return QMessageBox::warning(promptParent(), QStringLiteral("SSH Host Key"), message, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
         == QMessageBox::Yes;
+}
+
+SshKeyboardAnswers SshTransport::answerKeyboardInteractive(const QString &title, const QString &instruction, const QStringList &questions,
+                                                           const QList<bool> &echo)
+{
+    return SshConnectHelper::askKeyboardInteractive(promptParent(), title, instruction, questions, echo);
 }
 
 SshCredentialPrompt SshTransport::promptForPassword(const QString &host, const QString &username)

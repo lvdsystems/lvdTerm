@@ -23,6 +23,8 @@ add_executable(lvdterm WIN32
     terminal/TerminalView.h
     core/AppSettings.cpp
     core/AppSettings.h
+    core/CommandLine.cpp
+    core/CommandLine.h
     core/ConnectionProfile.cpp
     core/ConnectionProfile.h
     core/Crypto.cpp
@@ -117,6 +119,8 @@ add_executable(lvdterm WIN32
     ui/WelcomeWidget.h
     ui/AboutDialog.cpp
     ui/AboutDialog.h
+    ui/ProfileTreeWidget.cpp
+    ui/ProfileTreeWidget.h
     ui/SplitPicker.cpp
     ui/SplitPicker.h
     resources/license.qrc

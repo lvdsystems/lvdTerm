@@ -86,23 +86,63 @@ bool checkCertificate(const QString &host, quint16 port, const QString &fingerpr
 } // namespace
 
 VncTransport::VncTransport(VncConnectionSettings settings, QObject *parent)
+    : VncTransport(std::move(settings), std::make_shared<Remembered>(), parent)
+{
+}
+
+VncTransport::VncTransport(VncConnectionSettings settings, std::shared_ptr<Remembered> remembered, QObject *parent)
     : Transport(parent)
     , m_settings(std::move(settings))
     , m_client(new VncClient(this))
+    , m_remembered(std::move(remembered))
 {
     m_client->setPasswordProvider([this](QString &password) {
+        if (!m_remembered->password.isEmpty()) {
+            password = m_remembered->password;
+            m_usedRemembered = true;
+            return true;
+        }
         bool ok = false;
         password = QInputDialog::getText(promptParent(), QStringLiteral("VNC Password"),
                                          QStringLiteral("Password for %1:").arg(m_settings.host), QLineEdit::Password, QString(), &ok);
+        if (ok)
+            m_typed.password = password;
         return ok;
     });
-    m_client->setCredentialsProvider([this](QString &user, QString &password) { return askCredentials(m_settings.host, user, password); });
+    m_client->setCredentialsProvider([this](QString &user, QString &password) {
+        if (m_remembered->havePlain) {
+            user = m_remembered->plainUser;
+            password = m_remembered->plainPassword;
+            m_usedRemembered = true;
+            return true;
+        }
+        if (!askCredentials(m_settings.host, user, password))
+            return false;
+        m_typed.plainUser = user;
+        m_typed.plainPassword = password;
+        m_typed.havePlain = true;
+        return true;
+    });
     m_client->setCertificateChecker([this](const QString &fingerprint, const QString &subject, const QString &issuer) {
         return checkCertificate(m_settings.host, m_settings.port, fingerprint, subject, issuer);
     });
 
-    connect(m_client, &VncClient::ready, this, [this] { setState(State::Connected); });
+    connect(m_client, &VncClient::ready, this, [this] {
+        // What was typed got us in: this pane's reconnects use it.
+        if (!m_typed.password.isEmpty())
+            m_remembered->password = m_typed.password;
+        if (m_typed.havePlain) {
+            m_remembered->plainUser = m_typed.plainUser;
+            m_remembered->plainPassword = m_typed.plainPassword;
+            m_remembered->havePlain = true;
+        }
+        setState(State::Connected);
+    });
     connect(m_client, &VncClient::failed, this, [this](const QString &message) {
+        // Refused with what was remembered (the password was changed, say):
+        // forget it, so the next attempt asks.
+        if (m_usedRemembered && state() == State::Connecting)
+            *m_remembered = Remembered();
         emit errorOccurred(message);
         setState(State::Error);
     });

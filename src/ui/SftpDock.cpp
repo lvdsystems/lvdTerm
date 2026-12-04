@@ -1,6 +1,11 @@
 #include "SftpDock.h"
 
 #include <QAction>
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QGridLayout>
+#include <QRegularExpressionValidator>
 #include <QApplication>
 #include <QDir>
 #include <QDrag>
@@ -611,8 +616,25 @@ SftpDock::SftpDock(QWidget *parent)
     m_view->setColumnWidth(SftpModel::TypeColumn, 90);
     m_view->setColumnWidth(SftpModel::SizeColumn, 80);
 
-    m_progressBar->setVisible(false);
     m_progressBar->setRange(0, 100);
+    m_progressRow = new QWidget(this);
+    m_cancelButton = new QToolButton(m_progressRow);
+    m_cancelButton->setText(QStringLiteral("Cancel"));
+    m_cancelButton->setToolTip(QStringLiteral("Stop this transfer, and the ones waiting after it"));
+    auto *progressLayout = new QHBoxLayout(m_progressRow);
+    progressLayout->setContentsMargins(0, 0, 0, 0);
+    progressLayout->setSpacing(4);
+    progressLayout->addWidget(m_progressBar, 1);
+    progressLayout->addWidget(m_cancelButton);
+    m_progressRow->setVisible(false);
+    m_progressRow->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    connect(m_cancelButton, &QToolButton::clicked, this, [this] {
+        if (!m_session)
+            return;
+        m_cancelButton->setEnabled(false); // until the next transfer starts
+        setStatus(QStringLiteral("Cancelling..."));
+        m_session->cancelTransfers();
+    });
 
     connect(m_pathBar, &PathBar::segmentClicked, this, &SftpDock::navigateToPath);
     connect(m_pathBar, &PathBar::copyRequested, this, &SftpDock::copyPath);
@@ -676,7 +698,7 @@ SftpDock::SftpDock(QWidget *parent)
     layout->addWidget(pathBar);
     layout->addWidget(m_view, 1);
     layout->addWidget(m_statusLabel);
-    layout->addWidget(m_progressBar);
+    layout->addWidget(m_progressRow);
     setWidget(container);
 
     // Let the dock shrink to a thin strip: none of these may impose its
@@ -1190,6 +1212,10 @@ void SftpDock::onDirectoryListed(const QString &path, const QVector<SftpEntry> &
 void SftpDock::onOperationFailed(const QString &operation, const QString &path, const QString &message)
 {
     m_model->markLoadFailed(path);
+    if (message == QStringLiteral("Cancelled")) {
+        setStatus(QStringLiteral("Cancelled: %1").arg(path));
+        return;
+    }
     if (operation == QStringLiteral("create")) {
         // Creation never overwrites (see SftpClient::createFile), and the
         // server's own wording for "already exists" is just "failure".
@@ -1205,7 +1231,8 @@ void SftpDock::onOperationSucceeded(const QString &operation, const QString &pat
 
     if (operation == QStringLiteral("delete") || operation == QStringLiteral("rename")) {
         m_model->removeEntry(path);
-    } else if (operation == QStringLiteral("mkdir") || operation == QStringLiteral("upload") || operation == QStringLiteral("create")) {
+    } else if (operation == QStringLiteral("mkdir") || operation == QStringLiteral("upload") || operation == QStringLiteral("create")
+               || operation == QStringLiteral("permissions")) {
         // Re-list the parent so the new entry (with a real size, for an
         // upload) shows up, rather than trying to patch the tree by hand.
         const int lastSlash = path.lastIndexOf(QLatin1Char('/'));
@@ -1218,9 +1245,12 @@ void SftpDock::onOperationSucceeded(const QString &operation, const QString &pat
 void SftpDock::onTransferStarted(const QString &path, qint64 totalBytes)
 {
     Q_UNUSED(totalBytes);
-    m_progressBar->setVisible(true);
+    m_progressRow->setVisible(true);
+    m_cancelButton->setEnabled(true);
     m_progressBar->setValue(0);
-    setStatus(QStringLiteral("Transferring %1...").arg(path));
+    const int waiting = m_session ? m_session->pendingTransfers() - 1 : 0;
+    setStatus(waiting > 0 ? QStringLiteral("Transferring %1... (%2 more waiting)").arg(path).arg(waiting)
+                          : QStringLiteral("Transferring %1...").arg(path));
 }
 
 void SftpDock::onTransferProgress(const QString &path, qint64 bytesDone, qint64 totalBytes)
@@ -1232,7 +1262,7 @@ void SftpDock::onTransferProgress(const QString &path, qint64 bytesDone, qint64 
 
 void SftpDock::onTransferFinished(const QString &path, bool ok)
 {
-    m_progressBar->setVisible(false);
+    m_progressRow->setVisible(false);
     setStatus(ok ? QStringLiteral("Done: %1").arg(path) : QStringLiteral("Failed: %1").arg(path));
 }
 
@@ -1289,6 +1319,8 @@ void SftpDock::showItemContextMenu(const QPoint &pos)
     }
     connect(menu.addAction(QStringLiteral("Download...")), &QAction::triggered, this, &SftpDock::downloadSelected);
     connect(menu.addAction(QStringLiteral("Rename...")), &QAction::triggered, this, &SftpDock::renameSelected);
+    if (m_model->permissionsOf(index) >= 0)
+        connect(menu.addAction(QStringLiteral("Permissions...")), &QAction::triggered, this, &SftpDock::changePermissions);
     menu.addSeparator();
     connect(menu.addAction(QStringLiteral("New File...")), &QAction::triggered, this, &SftpDock::newFile);
     menu.addSeparator();
@@ -1390,6 +1422,93 @@ void SftpDock::deleteSelected()
         m_session->removeDirectory(path); // recursive if not empty, see SftpClient::removeDirectory
     else
         m_session->removeFile(path);
+}
+
+// The nine permission bits as check boxes, with the number chmod takes
+// beside them (which also reaches setuid, setgid and sticky).
+static bool askPermissions(QWidget *parent, const QString &name, int *mode)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(QStringLiteral("Permissions"));
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->addWidget(new QLabel(QStringLiteral("Permissions of \"%1\":").arg(name), &dialog));
+
+    auto *grid = new QGridLayout();
+    const QStringList who = {QStringLiteral("Owner"), QStringLiteral("Group"), QStringLiteral("Others")};
+    const QStringList what = {QStringLiteral("Read"), QStringLiteral("Write"), QStringLiteral("Execute")};
+    QVector<QCheckBox *> boxes; // from the highest bit (owner read) down
+    for (int row = 0; row < 3; ++row) {
+        grid->addWidget(new QLabel(who.at(row), &dialog), row, 0);
+        for (int column = 0; column < 3; ++column) {
+            auto *box = new QCheckBox(what.at(column), &dialog);
+            grid->addWidget(box, row, column + 1);
+            boxes.append(box);
+        }
+    }
+    layout->addLayout(grid);
+
+    auto *octal = new QLineEdit(&dialog);
+    octal->setValidator(new QRegularExpressionValidator(QRegularExpression(QStringLiteral("[0-7]{1,4}")), octal));
+    octal->setMaximumWidth(80);
+    auto *octalRow = new QHBoxLayout();
+    octalRow->addWidget(new QLabel(QStringLiteral("As a number:"), &dialog));
+    octalRow->addWidget(octal);
+    octalRow->addStretch();
+    layout->addLayout(octalRow);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    int value = *mode & 07777;
+    auto showValue = [&](bool boxesToo, bool numberToo) {
+        if (boxesToo) {
+            for (int bit = 0; bit < 9; ++bit) {
+                const QSignalBlocker blocker(boxes.at(bit));
+                boxes.at(bit)->setChecked(value & (0400 >> bit));
+            }
+        }
+        if (numberToo) {
+            const QSignalBlocker blocker(octal);
+            octal->setText(QString::number(value, 8).rightJustified(3, QLatin1Char('0')));
+        }
+    };
+    for (int bit = 0; bit < 9; ++bit) {
+        QObject::connect(boxes.at(bit), &QCheckBox::toggled, &dialog, [&, bit](bool on) {
+            value = on ? value | (0400 >> bit) : value & ~(0400 >> bit);
+            showValue(false, true);
+        });
+    }
+    QObject::connect(octal, &QLineEdit::textEdited, &dialog, [&](const QString &text) {
+        bool isNumber = false;
+        const int typed = text.toInt(&isNumber, 8);
+        if (isNumber) {
+            value = typed & 07777;
+            showValue(true, false);
+        }
+    });
+    showValue(true, true);
+
+    if (dialog.exec() != QDialog::Accepted || value == (*mode & 07777))
+        return false;
+    *mode = value;
+    return true;
+}
+
+void SftpDock::changePermissions()
+{
+    if (!m_session)
+        return;
+
+    const QModelIndex current = m_view->currentIndex();
+    if (!current.isValid() || m_model->permissionsOf(current) < 0)
+        return;
+
+    const QString path = m_model->pathForIndex(current);
+    int mode = m_model->permissionsOf(current);
+    if (askPermissions(this, m_model->nameOf(current), &mode))
+        m_session->setPermissions(path, mode);
 }
 
 void SftpDock::renameSelected()

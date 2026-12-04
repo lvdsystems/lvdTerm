@@ -5,20 +5,205 @@ see the README for the broader feature picture and what's deliberately
 out of scope for now. Open an issue before starting on any of these
 (see [CONTRIBUTING.md](CONTRIBUTING.md)) so effort doesn't collide.
 
-## Next release (1.1) ✅ implemented, see CHANGELOG "Unreleased"
+## Plan for release 1.2
 
-- ✅ **VNC security**: TLS (type 18) and VeNCrypt (type 19) with its
-  TLS*/X509* sub-types, over OpenSSL (`src/transports/vnc/VncTls.cpp`);
-  X509 certificates trusted on first use (Trust Always / Once / Reject).
-  Still missing: VeNCrypt's unencrypted Plain sub-type (256), deliberately
-  (it sends the password in the clear).
-- ✅ **Terminal size after a reconnect**: a new transport now gets the
-  pane's current size (`TerminalSession::setTransport()`), and it is sent
-  again on reaching Connected.
-- ✅ **Docks can be made very small**: 48 px minimum width; the SFTP
-  toolbar drops its labels when narrow; lists no longer impose their
-  scroll-bar minimum.
-- ✅ **Activity halo on the tab LED** (Settings > General > Tab activity).
+Done in this order; each phase ends with a Windows build and a Linux
+build. The version is bumped to 1.2 only at the very end (phase 5).
+
+### Phase 0 - Toolchain
+
+- **T1. Qt >= 6.7 everywhere.** *Done: CMake requires 6.7; the AppImage
+  is built with Qt 6.8.3 (glibc ceiling 2.28, starts on X11). Still to
+  try on a real Ubuntu 22.04 desktop.* `find_package(Qt6 6.7 REQUIRED ...)` in
+  the root `CMakeLists.txt`, so no `#if QT_VERSION` guards are needed
+  (F3 uses `QFont::setFeature()`, new in 6.7). The AppImage build machine
+  (WSL Ubuntu 20.04) moves from Qt 6.5.3 to the current 6.8 LTS via
+  `aqtinstall`; update `packaging/linux/README.md` and the build script.
+  Re-check afterwards: the AppImage's glibc ceiling (`objdump -T`, must
+  stay <= 2.31) and that it still starts on the Ubuntu 22.04 target.
+  Consequence: a `.deb` can only be built on distros shipping Qt >= 6.7
+  (Debian 13, Ubuntu 24.10+).
+- **T2. Newer OpenSSL for the Windows build.** *Done: 4.1.1 (libssh2 and
+  FreeRDP build against it unchanged; one `const` fix in `VncTls.cpp`).
+  Checked at run time: SSH with ed25519/RSA/ECDSA and passphrase-protected
+  keys, every key exchange and host key type, AES-GCM/CTR, SFTP, VNC
+  TLS/X509 with and without password, RDP over TLS. Not checked: RDP with
+  NLA against a Windows host. Saved passwords use DPAPI on Windows, not
+  OpenSSL.* Replace the vendored
+  3.5.8 static libraries in `third_party/openssl-prebuilt/` with the
+  latest stable release, following `BUILDING.md` (update it with the new
+  version and anything that changed). If the latest is a new major
+  version, first check libssh2 and FreeRDP build against it; otherwise
+  stay on the newest release of the current LTS line. Re-test: SSH
+  (password, key, ed25519), SFTP, RDP (NLA/TLS), VNC TLS (types 18/19),
+  saved-password decryption. Update `THIRD_PARTY_LICENSES.md`.
+
+### Phase 1 - Terminal font fixes (F1-F9)
+
+*Done (F1-F9), checked with the harness on Consolas, Cascadia Code / Mono,
+Courier New, Lucida Console, DejaVu Sans Mono and Segoe UI (not fixed
+pitch) at 100 / 125 / 150 %. How it was done differs from the notes below
+in two points: text is kept on the grid with letter spacing plus per-cell
+drawing of the unusual characters (F2, F7), and too-wide glyphs are scaled
+down instead of clipped (F4). See `third_party/qtermwidget/VENDORING.md`.
+Still to look at in the real app: the Settings page, and fonts with
+ligatures other than Cascadia (Fira Code, JetBrains Mono are not installed
+here).*
+
+Verified with an offscreen harness that renders the real
+`TerminalDisplay` to an image with several fonts (Consolas, Cascadia
+Code, Fira Code, JetBrains Mono, a Nerd Font, DejaVu Sans Mono) at 100 /
+125 / 150 % scale, before and after.
+
+- **F1. Bold wider than the cell.** In `fontChange()` measure the bold
+  face too; if its advance differs from the regular one, don't switch to
+  bold (intense colour only).
+- **F2. Fractional advance.** Measure with `QFontMetricsF`; when the real
+  advance isn't the integer cell width, draw one character per cell
+  instead of whole runs, so text can't drift from cursor and selection.
+- **F3. Ligatures.** Turn `liga`/`calt`/`clig` off on the terminal font
+  (`QFont::setFeature()`), with a Settings option to turn them back on.
+- **F4. Fallback glyphs.** Centre narrower fallback glyphs in their cell,
+  clip wider ones to it; draw block elements U+2580-259F ourselves, like
+  the box-drawing range, so bars and shades have no seams.
+- **F5. Characters above U+FFFF on Windows.** `Character::character` is
+  a 16-bit `wchar_t` there: widen it to `char32_t` and follow it through
+  the emulation (decode, width, extended-char table, selection/copy,
+  search). The biggest item of this phase; confirm the bug with the
+  harness first.
+- **F6. Font overwritten by an unrelated setting.** Split
+  `SettingsDialog::applyTerminalAppearance()`: colour scheme, font family
+  and size each save only themselves. A saved family that isn't installed
+  is shown as such instead of silently replaced.
+- **F7. Fonts failing the fixed-pitch test.** With F2 in place, treat
+  them through the per-cell path so columns and mouse positions agree;
+  keep them out of the font list if they can't be laid out on a grid.
+- **F8. Cell height.** Clip each run to its row; take the cell height
+  from ascent + descent of the main font and add a "line spacing"
+  setting.
+- **F9. Hex viewer font.** `HexDumpWidget` (and the SFTP file editor)
+  follow the terminal font and react to changes live.
+
+### Phase 2 - Usability
+
+Done (U1-U11). Checked with offscreen harnesses: the split picker, the
+shared tree and its filter, import / export, find (count, highlight,
+options), scrollback size, title and bell signals, per-connection look,
+Disconnect / Reconnect. Still to be tried by hand in the real window: zoom
+and keyboard navigation keys, the Settings and Edit Connection rows, the
+paste prompt, Full Screen, and the VNC / RDP pane menu (Ctrl+Alt+Del, Actual
+Size, the padlock, the remembered VNC password).
+
+Changed from the plan: U5 has no "unlimited, on file" choice - the vendored
+file-backed history reads the whole file back for every access since the
+Windows port, so the scrollback goes up to 1,000,000 lines in memory instead.
+
+- **U1. Zoom:** Ctrl+wheel, Ctrl+`+` / Ctrl+`-` / Ctrl+0 on the focused
+  terminal (changes the global size).
+- **U2. Keyboard navigation:** next / previous tab, tab by number, move
+  focus to the pane left / right / up / down - as rebindable commands.
+- **U3. Tab title and bell:** optionally follow the title the remote
+  program sets (unless the tab was renamed by hand); bell = flash the
+  tab LED / taskbar, optional sound.
+- **U4. Saved connections:** filter box above the tree, "Duplicate",
+  import / export to a file (passwords excluded unless asked).
+- **U5. Scrollback size** in Settings (default 5000, up to unlimited
+  on file).
+- **U6. Per-connection look:** optional colour scheme and font size in
+  the connection (e.g. red for production).
+- **U7. Find:** highlight all matches, match count, case / regex toggles.
+- **U8. Paste guard:** confirm before pasting several lines (optional).
+- **U9. Pane actions:** Disconnect without closing; Reconnect All.
+- **U10. VNC / RDP view:** full screen, send Ctrl+Alt+Del, fit / actual
+  size, a lock icon when the VNC session is encrypted, VNC password kept
+  for that pane's reconnects.
+- **U11. Split pane: choosing the session.** Redesign `SplitPicker`, the
+  picker a new pane shows after Split Right / Down. Today it is a flat
+  list of "folder/name" labels with no search worth the name. New design:
+  - the saved connections as the same folder tree as the Connections
+    dock (same icons per type, same order, folders remember whether they
+    were open);
+  - a search box on top, focused when the picker opens: typing filters
+    the tree as you type, matching name, folder, host and user, case
+    insensitive, every word typed must match (so "prod db" finds
+    "Production/db-01"); matching folders open, the first match is
+    selected, Up / Down move through matches without leaving the box,
+    Enter connects, Esc cancels;
+  - the quick choices kept on top of the tree: "Same as this pane"
+    (duplicate), recently used connections, new SSH / Telnet / Serial /
+    RDP / VNC / local shell;
+  - usable in a small pane (no fixed minimum bigger than the pane).
+  The filter logic is shared with U4's filter box of the Connections
+  dock.
+
+### Phase 3 - Missing features
+
+- **M1. SSH authentication:** agent (Pageant / OpenSSH agent on Windows,
+  ssh-agent on Linux); real keyboard-interactive prompts (2FA codes)
+  instead of answering every prompt with the password.
+- **M2. SSH jump host / proxy:** connect through another saved SSH
+  connection (direct-tcpip), or a SOCKS5 / HTTP proxy.
+- **M3. SSH port forwarding:** local, remote and dynamic (SOCKS), per
+  connection, with a list of active forwards.
+- **M4. Terminal:** clickable URLs (Ctrl+click); send input to all panes
+  of a tab; startup commands / macros (see "Macro automation" below).
+- **M5. Serial:** DTR / RTS toggles, send BREAK, local echo, line-ending
+  choice; X/Y/ZMODEM file transfer.
+- **M6. Logging:** file-name pattern with date, time and host; rotation
+  by size.
+- **M7. SFTP:** transfer queue with progress, cancel and resume; change
+  permissions.
+- **M8. RDP:** verify the server certificate the same trust-on-first-use
+  way as VNC (reuses the VNC prompt); audio and drive redirection (needs
+  FreeRDP virtual channels built in - check size and licensing impact
+  first).
+- **M9. Application:** command line (`lvdterm ssh user@host`, `--profile
+  NAME`); Italian translation (Qt Linguist, language choice in Settings);
+  "new version available" check (off by default, GitHub releases).
+- **M10. Tests:** a `tests/` target run by CTest - VNC handshake against
+  a scripted server, VT100 rendering snapshots (the phase 1 harness),
+  profile store round-trip, tab order of the dialogs.
+
+Phase 3 is large. If 1.2 has to ship sooner, M2, M3, M8 and the ZMODEM
+part of M5 are the ones to move to 1.3.
+
+Status for 1.2:
+
+- **Done:** M1, M4 (links, input to all panes), M5 (lines, break, echo,
+  line ending), M6, M7 (cancel, waiting count, permissions), M9 (command
+  line), M10 (`tests/`: `test_core`, `test_terminal`, `test_picker`).
+- **Moved to 1.3:** M2, M3, M8; X/Y/ZMODEM (M5); resuming an interrupted
+  SFTP transfer (M7); startup commands / macros (M4, see "Macro
+  automation"); Italian translation and the new-version check (M9 - the
+  interface strings are `QStringLiteral`s today and have to become `tr()`
+  first); of M10, the VNC handshake against a scripted server, VT100
+  rendering snapshots and the dialogs' tab order.
+- **Checked against real servers / with the tests:** keyboard-interactive
+  and key + keyboard-interactive logins, the IPv6 / localhost fix, SFTP
+  cancel and permissions (OpenSSH in WSL); links, user input, log names
+  and rotation, serial line ending, the command-line parser.
+- **Not checked, needs hardware or a hand:** a login through a running SSH
+  agent (none on the build machine); a 2FA server asking several
+  questions at once; DTR / RTS / Break and local echo on a real serial
+  port; Ctrl+click on a link and "Send Input to All Panes" in the real
+  window; the Permissions dialog and the Cancel button by hand; opening
+  connections from the command line in the real window (the parser and
+  `--help` / `--version` are checked).
+
+### Phase 4 - Documentation
+
+README (features, requirements: Qt >= 6.7), CHANGELOG, this file,
+`THIRD_PARTY_LICENSES.md`, `packaging/linux/README.md`.
+
+### Phase 5 - Release 1.2
+
+Version 1.2 in `CMakeLists.txt` and `installer/lvdterm.iss`; CHANGELOG
+"Unreleased" becomes "1.2"; installer, portable zip, AppImage (and .deb
+if wanted); tag.
+
+Done, except the tag (and the commit): `dist/lvdterm-setup-1.2.exe`,
+`dist/lvdterm-1.2-portable.zip`, `dist/lvdterm-1.2-x86_64.AppImage`. No .deb
+was built.
 
 ## Build OpenSSL from source instead of vendoring a prebuilt binary
 

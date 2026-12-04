@@ -100,6 +100,7 @@ private slots:
     void newFolder();
     void deleteSelected();
     void renameSelected();
+    void changePermissions();
     void refresh();
 
 protected:
@@ -146,6 +147,8 @@ private:
     bool m_toolbarCompact = false;
     QLabel *m_statusLabel = nullptr;
     QProgressBar *m_progressBar = nullptr;
+    QWidget *m_progressRow = nullptr;      // the bar and Cancel, shown while a transfer runs
+    QToolButton *m_cancelButton = nullptr; // stops it and drops the transfers waiting behind it
 
     SftpSession *m_session = nullptr;
     std::optional<SshConnectionSettings> m_settings;

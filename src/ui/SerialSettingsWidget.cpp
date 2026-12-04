@@ -1,5 +1,6 @@
 #include "SerialSettingsWidget.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -53,6 +54,28 @@ SerialSettingsWidget::SerialSettingsWidget(QWidget *parent)
     m_flowControlCombo->addItem(QStringLiteral("RTS/CTS"), QSerialPort::HardwareControl);
     m_flowControlCombo->addItem(QStringLiteral("XON/XOFF"), QSerialPort::SoftwareControl);
 
+    m_lineEndingCombo = new QComboBox(this);
+    m_lineEndingCombo->addItem(QStringLiteral("CR (carriage return)"), static_cast<int>(SerialPortSettings::LineEnding::Cr));
+    m_lineEndingCombo->addItem(QStringLiteral("LF (line feed)"), static_cast<int>(SerialPortSettings::LineEnding::Lf));
+    m_lineEndingCombo->addItem(QStringLiteral("CR+LF"), static_cast<int>(SerialPortSettings::LineEnding::CrLf));
+    m_localEchoCheck = new QCheckBox(QStringLiteral("Local echo (show what is typed)"), this);
+    m_dtrCheck = new QCheckBox(QStringLiteral("DTR"), this);
+    m_rtsCheck = new QCheckBox(QStringLiteral("RTS"), this);
+    m_dtrCheck->setChecked(true);
+    m_rtsCheck->setChecked(true);
+    m_dtrCheck->setToolTip(QStringLiteral("The line's state when the port is opened; the pane menu changes it afterwards"));
+    m_rtsCheck->setToolTip(m_dtrCheck->toolTip());
+    auto *linesRow = new QWidget(this);
+    auto *linesLayout = new QHBoxLayout(linesRow);
+    linesLayout->setContentsMargins(0, 0, 0, 0);
+    linesLayout->addWidget(m_dtrCheck);
+    linesLayout->addWidget(m_rtsCheck);
+    linesLayout->addStretch();
+    // With RTS/CTS flow control the driver drives RTS.
+    auto updateRts = [this] { m_rtsCheck->setEnabled(m_flowControlCombo->currentData().toInt() != QSerialPort::HardwareControl); };
+    connect(m_flowControlCombo, &QComboBox::currentIndexChanged, this, updateRts);
+    updateRts();
+
     auto *form = new QFormLayout(this);
     form->setContentsMargins(0, 0, 0, 0);
     form->addRow(QStringLiteral("Port:"), portFieldRow);
@@ -61,6 +84,9 @@ SerialSettingsWidget::SerialSettingsWidget(QWidget *parent)
     form->addRow(QStringLiteral("Parity:"), m_parityCombo);
     form->addRow(QStringLiteral("Stop bits:"), m_stopBitsCombo);
     form->addRow(QStringLiteral("Flow control:"), m_flowControlCombo);
+    form->addRow(QStringLiteral("Enter sends:"), m_lineEndingCombo);
+    form->addRow(QStringLiteral("Lines when opened:"), linesRow);
+    form->addRow(QString(), m_localEchoCheck);
 
     // Tab follows the layout: Refresh sits right of the port, before Baud
     // rate (it is created after the combos, which Tab would follow).
@@ -106,12 +132,20 @@ SerialPortSettings SerialSettingsWidget::settings() const
     s.parity = static_cast<QSerialPort::Parity>(m_parityCombo->currentData().toInt());
     s.stopBits = static_cast<QSerialPort::StopBits>(m_stopBitsCombo->currentData().toInt());
     s.flowControl = static_cast<QSerialPort::FlowControl>(m_flowControlCombo->currentData().toInt());
+    s.lineEnding = static_cast<SerialPortSettings::LineEnding>(m_lineEndingCombo->currentData().toInt());
+    s.localEcho = m_localEchoCheck->isChecked();
+    s.dtr = m_dtrCheck->isChecked();
+    s.rts = m_rtsCheck->isChecked();
 
     return s;
 }
 
 void SerialSettingsWidget::setSettings(const SerialPortSettings &settings)
 {
+    m_lineEndingCombo->setCurrentIndex(qMax(0, m_lineEndingCombo->findData(static_cast<int>(settings.lineEnding))));
+    m_localEchoCheck->setChecked(settings.localEcho);
+    m_dtrCheck->setChecked(settings.dtr);
+    m_rtsCheck->setChecked(settings.rts);
     if (!settings.portName.isEmpty()) {
         const int index = m_portCombo->findData(settings.portName);
         if (index >= 0)

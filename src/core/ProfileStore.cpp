@@ -8,6 +8,8 @@
 #include <QSet>
 #include <QStandardPaths>
 
+#include <algorithm>
+
 ProfileStore::ProfileStore(QObject *parent) : QObject(parent)
 {
     load();
@@ -169,4 +171,165 @@ QStringList ProfileStore::allFolders() const
     QStringList sorted(folders.begin(), folders.end());
     sorted.sort(Qt::CaseInsensitive);
     return sorted;
+}
+
+namespace
+{
+const char *const kSecretSections[] = {"ssh", "vnc", "rdp"};
+
+// A profile as it goes into an export: without the secrets encrypted for
+// this account and, if asked for, with them in plain text instead.
+QJsonObject exportedJson(const ConnectionProfile &profile, bool includePasswords)
+{
+    QJsonObject object = profile.toJson();
+    for (const char *section : kSecretSections) {
+        const QString key = QString::fromLatin1(section);
+        if (!object.contains(key))
+            continue;
+        QJsonObject sub = object.value(key).toObject();
+        sub.remove(QStringLiteral("passwordProtected"));
+        sub.remove(QStringLiteral("passphraseProtected"));
+        object[key] = sub;
+    }
+    if (!includePasswords)
+        return object;
+
+    auto put = [&object](const char *section, const char *name, const QString &secret) {
+        if (secret.isEmpty())
+            return;
+        QJsonObject sub = object.value(QLatin1String(section)).toObject();
+        sub[QLatin1String(name)] = secret;
+        object[QLatin1String(section)] = sub;
+    };
+    switch (profile.type) {
+    case ConnectionProfile::Type::Ssh:
+        put("ssh", "password", profile.ssh.password);
+        put("ssh", "passphrase", profile.ssh.passphrase);
+        break;
+    case ConnectionProfile::Type::Vnc:
+        put("vnc", "password", profile.vnc.password);
+        break;
+    case ConnectionProfile::Type::Rdp:
+        put("rdp", "password", profile.rdp.password);
+        break;
+    default:
+        break;
+    }
+    return object;
+}
+
+ConnectionProfile importedProfile(const QJsonObject &object)
+{
+    // fromJson() reads the secrets this account can decrypt (a
+    // connections.json of this very account); plain ones win.
+    ConnectionProfile profile = ConnectionProfile::fromJson(object);
+    auto plain = [&object](const char *section, const char *name) {
+        return object.value(QLatin1String(section)).toObject().value(QLatin1String(name)).toString();
+    };
+    if (const QString s = plain("ssh", "password"); !s.isEmpty())
+        profile.ssh.password = s;
+    if (const QString s = plain("ssh", "passphrase"); !s.isEmpty())
+        profile.ssh.passphrase = s;
+    if (const QString s = plain("vnc", "password"); !s.isEmpty())
+        profile.vnc.password = s;
+    if (const QString s = plain("rdp", "password"); !s.isEmpty())
+        profile.rdp.password = s;
+    return profile;
+}
+} // namespace
+
+bool ProfileStore::exportToFile(const QString &path, bool includePasswords, QString *error) const
+{
+    QJsonArray profilesArray;
+    for (const ConnectionProfile &p : m_profiles)
+        profilesArray.append(exportedJson(p, includePasswords));
+    QJsonArray emptyFoldersArray;
+    for (const QString &folder : m_emptyFolders)
+        emptyFoldersArray.append(folder);
+
+    QJsonObject root;
+    root[QStringLiteral("lvdtermConnections")] = 1; // format version
+    root[QStringLiteral("profiles")] = profilesArray;
+    root[QStringLiteral("emptyFolders")] = emptyFoldersArray;
+
+    QFile file(path);
+    const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(bytes) != bytes.size()) {
+        if (error)
+            *error = file.errorString();
+        return false;
+    }
+    return true;
+}
+
+int ProfileStore::importFromFile(const QString &path, int *skipped, QString *error)
+{
+    if (skipped)
+        *skipped = 0;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error)
+            *error = file.errorString();
+        return -1;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    QJsonArray profilesArray;
+    QJsonArray foldersArray;
+    if (doc.isArray()) {
+        profilesArray = doc.array();
+    } else if (doc.isObject() && doc.object().value(QStringLiteral("profiles")).isArray()) {
+        profilesArray = doc.object().value(QStringLiteral("profiles")).toArray();
+        foldersArray = doc.object().value(QStringLiteral("emptyFolders")).toArray();
+    } else {
+        if (error)
+            *error = parseError.error != QJsonParseError::NoError ? parseError.errorString()
+                                                                  : QStringLiteral("this is not a file of lvdterm connections");
+        return -1;
+    }
+
+    int added = 0;
+    bool anyChanged = false;
+    for (const QJsonValue &v : profilesArray) {
+        if (!v.isObject())
+            continue;
+        ConnectionProfile profile = importedProfile(v.toObject());
+        // Already here, under whatever id (an earlier import of the same
+        // file gave a new one to what had been edited here since)?
+        QJsonObject settings = exportedJson(profile, false);
+        settings.remove(QStringLiteral("id"));
+        bool idTaken = false;
+        bool alreadyHere = false;
+        for (const ConnectionProfile &p : std::as_const(m_profiles)) {
+            idTaken = idTaken || p.id == profile.id;
+            QJsonObject other = exportedJson(p, false);
+            other.remove(QStringLiteral("id"));
+            if (other == settings) {
+                alreadyHere = true;
+                break;
+            }
+        }
+        if (alreadyHere) {
+            if (skipped)
+                ++*skipped;
+            continue;
+        }
+        if (idTaken)
+            profile.id = QUuid::createUuid();
+        m_profiles.append(profile);
+        ++added;
+        anyChanged = true;
+    }
+    for (const QJsonValue &v : foldersArray) {
+        const QString folder = v.toString();
+        if (!folder.isEmpty() && !m_emptyFolders.contains(folder)) {
+            m_emptyFolders.append(folder);
+            anyChanged = true;
+        }
+    }
+    if (anyChanged) {
+        save();
+        emit changed();
+    }
+    return added;
 }

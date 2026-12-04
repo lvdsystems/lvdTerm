@@ -94,7 +94,7 @@ void SftpClient::connectToHost()
         return;
     }
 
-    if (!SshConnectHelper::authenticate(m_session, m_settings, &error)) {
+    if (!SshConnectHelper::authenticate(m_session, m_settings, &error, m_hostKeyPromptTarget)) {
         emit connectFailed(error, SshConnectHelper::isConnectionError(m_session));
         teardown();
         return;
@@ -236,8 +236,21 @@ void SftpClient::listDirectory(const QString &path)
     emit directoryListed(path, entries);
 }
 
+bool SftpClient::cancelled(QString *errorMessage) const
+{
+    if (!m_cancel)
+        return false;
+    *errorMessage = QStringLiteral("Cancelled");
+    return true;
+}
+
 bool SftpClient::downloadFileInternal(const QString &remotePath, const QString &localPath, QString *errorMessage)
 {
+    if (cancelled(errorMessage)) {
+        emit transferFinished(remotePath, false);
+        return false;
+    }
+
     LIBSSH2_SFTP_HANDLE *handle = libssh2_sftp_open(m_sftp, remotePath.toUtf8().constData(), LIBSSH2_FXF_READ, 0);
     if (!handle) {
         *errorMessage = lastSftpError();
@@ -264,6 +277,10 @@ bool SftpClient::downloadFileInternal(const QString &remotePath, const QString &
     bool ok = true;
     ssize_t n;
     while ((n = libssh2_sftp_read(handle, buffer, sizeof(buffer))) > 0) {
+        if (cancelled(errorMessage)) {
+            ok = false;
+            break;
+        }
         if (localFile.write(buffer, n) != n) {
             *errorMessage = QStringLiteral("Could not write local file: %1").arg(localFile.errorString());
             ok = false;
@@ -306,6 +323,11 @@ void SftpClient::downloadFile(const QString &remotePath, const QString &localPat
 
 bool SftpClient::uploadFileInternal(const QString &localPath, const QString &remotePath, QString *errorMessage)
 {
+    if (cancelled(errorMessage)) {
+        emit transferFinished(remotePath, false);
+        return false;
+    }
+
     QFile localFile(localPath);
     if (!localFile.open(QIODevice::ReadOnly)) {
         *errorMessage = QStringLiteral("Could not open local file: %1").arg(localPath);
@@ -329,6 +351,10 @@ bool SftpClient::uploadFileInternal(const QString &localPath, const QString &rem
     qint64 done = 0;
     bool ok = true;
     while (!localFile.atEnd()) {
+        if (cancelled(errorMessage)) {
+            ok = false;
+            break;
+        }
         const qint64 n = localFile.read(buffer, sizeof(buffer));
         if (n < 0) {
             *errorMessage = QStringLiteral("Could not read local file: %1").arg(localFile.errorString());
@@ -618,6 +644,24 @@ void SftpClient::renameEntry(const QString &oldPath, const QString &newPath)
     }
 
     emit operationSucceeded(QStringLiteral("rename"), oldPath);
+}
+
+void SftpClient::setPermissions(const QString &path, int mode)
+{
+    if (!m_sftp) {
+        emit operationFailed(QStringLiteral("permissions"), path, QStringLiteral("Not connected"));
+        return;
+    }
+
+    LIBSSH2_SFTP_ATTRIBUTES attrs = {};
+    attrs.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
+    attrs.permissions = static_cast<unsigned long>(mode) & 07777;
+    if (libssh2_sftp_setstat(m_sftp, path.toUtf8().constData(), &attrs) != 0) {
+        emit operationFailed(QStringLiteral("permissions"), path, lastSftpError());
+        return;
+    }
+
+    emit operationSucceeded(QStringLiteral("permissions"), path);
 }
 
 void SftpClient::teardown()

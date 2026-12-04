@@ -3,6 +3,8 @@
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 
+#include <atomic>
+
 #include <QMetaType>
 #include <QObject>
 #include <QPointer>
@@ -72,6 +74,17 @@ public slots:
     void removeFile(const QString &path);
     void removeDirectory(const QString &path); // recursive - see .cpp
     void renameEntry(const QString &oldPath, const QString &newPath);
+    void setPermissions(const QString &path, int mode); // the 12 permission bits (chmod)
+
+    // Ends "cancel": queued by SftpSession behind the transfers that were
+    // waiting when Cancel was pressed, so that those are dropped too.
+    void clearCancel() { m_cancel = false; }
+
+public:
+    // From any thread: the transfer under way stops at its next chunk
+    // (what it had written so far is removed), and transfers started
+    // before clearCancel() do not begin. Each reports "Cancelled".
+    void requestCancel() { m_cancel = true; }
 
 signals:
     void connected(const QString &homePath);
@@ -118,4 +131,6 @@ private:
     LIBSSH2_SESSION *m_session = nullptr;
     LIBSSH2_SFTP *m_sftp = nullptr;
     QTimer *m_idleCheck = nullptr; // see checkConnection()
+    std::atomic<bool> m_cancel{false}; // see requestCancel()
+    bool cancelled(QString *errorMessage) const;
 };

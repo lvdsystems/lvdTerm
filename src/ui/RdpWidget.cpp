@@ -7,6 +7,7 @@
 #include <QPainter>
 #include <QWheelEvent>
 
+#include "core/ShortcutManager.h"
 #include "transports/rdp/RdpClient.h"
 
 namespace
@@ -125,6 +126,16 @@ QRectF RdpWidget::targetRect() const
     const QSize desktop = m_client ? m_client->desktopSize() : QSize();
     if (desktop.isEmpty())
         return rect();
+    if (!m_scaleToFit) {
+        // Actual size: centred where it fits, else slid by the mouse position.
+        auto origin = [](qreal remote, qreal pane, qreal mouse) {
+            if (remote <= pane)
+                return (pane - remote) / 2;
+            return -(remote - pane) * qBound<qreal>(0, mouse / qMax<qreal>(1, pane - 1), 1);
+        };
+        return QRectF(QPointF(qRound(origin(desktop.width(), width(), m_lastMousePos.x())), qRound(origin(desktop.height(), height(), m_lastMousePos.y()))),
+                      QSizeF(desktop));
+    }
     const qreal scale = qMin(static_cast<qreal>(width()) / desktop.width(), static_cast<qreal>(height()) / desktop.height());
     const QSizeF size(desktop.width() * scale, desktop.height() * scale);
     return QRectF(QPointF((width() - size.width()) / 2, (height() - size.height()) / 2), size);
@@ -147,8 +158,29 @@ void RdpWidget::paintEvent(QPaintEvent *)
     p.fillRect(rect(), Qt::black);
     if (!m_client)
         return;
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, m_scaleToFit);
     m_client->paintTo(&p, targetRect());
+}
+
+void RdpWidget::setScaleToFit(bool fit)
+{
+    if (m_scaleToFit == fit)
+        return;
+    m_scaleToFit = fit;
+    update();
+}
+
+void RdpWidget::sendCtrlAltDel()
+{
+    if (!m_client)
+        return;
+    // Left Ctrl, left Alt, and Delete (an extended key) as physical keys.
+    m_client->sendScancode(0x1d, false, true);
+    m_client->sendScancode(0x38, false, true);
+    m_client->sendScancode(0x53, true, true);
+    m_client->sendScancode(0x53, true, false);
+    m_client->sendScancode(0x38, false, false);
+    m_client->sendScancode(0x1d, false, false);
 }
 
 void RdpWidget::mousePressEvent(QMouseEvent *event)
@@ -176,6 +208,12 @@ void RdpWidget::mouseMoveEvent(QMouseEvent *event)
 {
     if (!m_client)
         return;
+    if (!m_scaleToFit) {
+        m_lastMousePos = event->position();
+        const QSize desktop = m_client->desktopSize();
+        if (desktop.width() > width() || desktop.height() > height())
+            update();
+    }
     const QPoint p = toRemote(event->position());
     m_client->sendMouse(p.x(), p.y(), event->buttons(), Qt::NoButton, false);
 }
@@ -245,6 +283,11 @@ void RdpWidget::focusOutEvent(QFocusEvent *event)
 bool RdpWidget::event(QEvent *event)
 {
     if (event->type() == QEvent::ShortcutOverride && m_client) {
+        // All but Full Screen's key (F11): with that one taken too there
+        // would be no key left to come back from a full-screen desktop.
+        const QKeySequence fullScreen = ShortcutManager::instance().sequence(QStringLiteral("view.fullScreen"));
+        if (!fullScreen.isEmpty() && fullScreen == QKeySequence(static_cast<QKeyEvent *>(event)->keyCombination()))
+            return QWidget::event(event);
         event->accept();
         return true;
     }

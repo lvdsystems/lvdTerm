@@ -47,6 +47,18 @@ public:
     // confirmation prompt for this lives in ConnectionTreeDock.
     void removeFolder(const QString &path);
 
+    // Writes every connection and folder to a file another lvdterm can
+    // import. Saved passwords are left out (the ones in connections.json
+    // are bound to this Windows account anyway) unless includePasswords,
+    // which writes them as plain text.
+    bool exportToFile(const QString &path, bool includePasswords, QString *error = nullptr) const;
+    // Adds the connections and folders of such a file (or of a
+    // connections.json) to the ones here. A connection that is already
+    // here with the same settings is skipped; one that was edited here
+    // since is added next to it as a new one. Returns how many were added, -1 if
+    // the file could not be read; *skipped counts the ones already here.
+    int importFromFile(const QString &path, int *skipped = nullptr, QString *error = nullptr);
+
 signals:
     void changed();
 

@@ -1,6 +1,6 @@
 # Vendored OpenSSL (win64, llvm-mingw)
 
-Source: https://github.com/openssl/openssl.git, tag `openssl-3.5.8` (see
+Source: https://github.com/openssl/openssl.git, tag `openssl-4.1.1` (see
 `OPENSSL_UPSTREAM.txt`). License: Apache-2.0 (see `LICENSE.txt`).
 
 ## Why a prebuilt static lib instead of a CMake FetchContent build
@@ -28,8 +28,9 @@ add another target triple/kit.
    - `Locale::Maketext::Simple` (JESSE/Locale-Maketext-Simple-0.21)
    - `ExtUtils::MakeMaker` (BINGOS/ExtUtils-MakeMaker-7.78)
    - `podlators` (RRA/podlators-v6.1.1) — provides `Pod::Text`
-   - `Pod::Simple` (KHW/Pod-Simple-3.48) — provides `Pod::Escapes` as a
-     dependency
+   - `Pod::Simple` (KHW/Pod-Simple-3.48)
+   - `Pod::Escapes` (NEILB/Pod-Escapes-1.07) — needed by `Pod::Simple`,
+     a separate distribution
    - `Pod::Usage` (MAREKR/Pod-Usage-2.05) — superseded by the copy that
      ships inside podlators/Pod-Simple, kept for completeness
    Copy each distribution's `lib/*` into one directory, e.g.
@@ -42,10 +43,11 @@ add another target triple/kit.
    ```
    PATH="<llvm-mingw>/bin:$PATH" \
    PERL5LIB=/c/path/to/perl-extra-lib \
-   perl Configure mingw64 no-shared no-asm no-tests no-docs no-engine \
+   perl Configure mingw64 no-shared no-asm no-tests no-docs \
        --cross-compile-prefix=x86_64-w64-mingw32- CC=clang \
        --prefix=/tmp/openssl-out
    ```
+   (OpenSSL 3.x also took `no-engine` here; 4.x has no engine API left.)
 
 3. **Build**, passing `PERL` as a `make` *command-line* variable rather
    than relying on the `PERL5LIB` environment variable reaching the
@@ -86,7 +88,23 @@ add another target triple/kit.
    `win64-llvm-mingw/lib/`, and `include/openssl/` (the public headers
    only — `include/internal/` and `include/crypto/` are OpenSSL's own
    private build-time headers, not part of the public API surface
-   consumers link against) into `win64-llvm-mingw/include/`.
+   consumers link against) into `win64-llvm-mingw/include/`. Replace the
+   whole `include/openssl/` directory rather than copying over it, so
+   headers the new version dropped don't linger.
+
+5. **Rebuild what links it.** libssh2 and lvdterm pick the new headers
+   up by themselves, but FreeRDP is built as a CMake `ExternalProject`
+   and is *not* rebuilt when only the OpenSSL files change - it would
+   keep objects compiled against the old headers and link them to the new
+   library. Delete `<build>/third_party/freerdp-build` and
+   `<build>/lvd_freerdp_build-prefix`, then build.
+
+6. **Check it at run time**, not just that it links: an SSH login with
+   each key type (ed25519, RSA, ECDSA, a passphrase-protected one), SFTP,
+   an encrypted VNC session (TLS and X509) and an RDP session over TLS.
+   The 3.5 -> 4.1 update needed one source change (OpenSSL 4 returns
+   `const X509_NAME *` from the certificate getters) and passed all of
+   these.
 
 ## Consuming this in CMake
 
