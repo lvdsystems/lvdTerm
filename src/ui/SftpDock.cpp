@@ -1,5 +1,7 @@
 #include "SftpDock.h"
 
+#include <algorithm>
+
 #include <QAction>
 #include <QCheckBox>
 #include <QDialog>
@@ -39,7 +41,11 @@
 
 #include "core/AppSettings.h"
 #include "ui/SftpFileEditor.h"
+#include "sftp/SftpFileSource.h"
 #include "sftp/SftpSession.h"
+#ifdef Q_OS_WIN
+#include "ui/SftpDragOut.h"
+#endif
 
 namespace
 {
@@ -91,9 +97,8 @@ QIcon makeRenameIcon()
 } // namespace
 
 // A single-folder, Explorer-style listing (not a tree - see SftpDock.h)
-// that knows how to drag remote files out to Explorer (downloading them
-// to a temp file first - blocking briefly, see SftpDock.h) and accept
-// files dragged in from Explorer (upload). Defined here rather than in
+// that knows how to drag remote files out to Explorer (see startDrag())
+// and accept files dragged in from Explorer (upload). Defined here rather than in
 // its own header since nothing outside this file needs it; AUTOMOC still
 // picks it up via the #include "SftpDock.moc" at the end of this file.
 // Lays children out left to right and wraps onto further rows when the
@@ -371,12 +376,25 @@ public:
         return (index.isValid() && m_model->isDirectory(index)) ? m_model->pathForIndex(index) : m_model->pathForIndex(rootIndex());
     }
 
+    // The selected files and folders of the folder being shown, top to
+    // bottom. (The selection can still hold the folder that was entered.)
+    QModelIndexList selectedItems() const
+    {
+        QModelIndexList items;
+        for (const QModelIndex &index : selectionModel()->selectedRows(SftpModel::NameColumn)) {
+            if (index.parent() == rootIndex())
+                items << index;
+        }
+        std::sort(items.begin(), items.end(), [](const QModelIndex &a, const QModelIndex &b) { return a.row() < b.row(); });
+        return items;
+    }
+
     void setSftpModel(SftpModel *model) { m_model = model; }
     void setSession(SftpSession *session) { m_session = session; }
 
 signals:
     void uploadRequested(const QString &localPath, const QString &remotePath);
-    void dragOutTooLarge(); // selection wasn't a single small file - see startDrag()
+    void statusMessage(const QString &text); // how dragging files out is going - see startDrag()
     // Browser-style history navigation: a mouse's back/forward side
     // buttons, the Back/Forward media keys (Qt::Key_Back/Key_Forward,
     // what Logitech-style button remapping sends), or Alt+Left/Right.
@@ -484,98 +502,141 @@ protected:
     }
 
     // QTableView::startDrag() would use the model's own mimeData(), which
-    // we don't implement (see SftpModel) - drag-out needs to actually
-    // download the file first, which only this view (with a live
-    // SftpSession) can do, and Qt's QDrag/QMimeData API needs that
-    // download to have *already happened* before the OS drag can even
-    // start (there's no cross-platform way to hand Explorer bytes lazily,
-    // only once it's actually dropped somewhere - that needs a native
-    // Windows OLE IDataObject with delayed rendering, a substantial
-    // separate feature, not attempted here).
+    // SftpModel doesn't have: what is dragged is on another computer.
     //
-    // Blocking the GUI thread to eagerly download was reported as feeling
-    // like a crash/freeze, worse the bigger the transfer - and for a
-    // folder or a large file, it also means writing a full temporary copy
-    // to disk that's only ever needed if the user actually completes the
-    // drag (most of which is wasted work if they don't). So eager
-    // temp-file drag-out is only offered for a single small file, where
-    // the wait is negligible either way; anything bigger is redirected to
-    // the toolbar's "Download..." (downloadSelected()), which is already
-    // fully non-blocking and streams straight to a chosen destination
-    // with no temp file at all.
+    // Windows: any number of files and folders. The drag starts at once and
+    // Explorer fetches them after the drop, see SftpDragOut.
+    //
+    // Elsewhere there is nothing like it, so the files have to be here before
+    // the drag can start: downloaded to a temporary folder, with the window
+    // waiting. Hence only files, and only a few MB; "Download..." does the rest.
     void startDrag(Qt::DropActions supportedActions) override
     {
         Q_UNUSED(supportedActions);
         if (!m_model || !m_session)
             return;
 
-        const QModelIndexList selected = selectionModel()->selectedRows(SftpModel::NameColumn);
-        constexpr qint64 kMaxEagerDragBytes = 5 * 1024 * 1024; // a few MB transfers near-instantly on any real link
-        const bool eligible = selected.size() == 1 && !m_model->isDirectory(selected.first())
-                            && m_model->sizeOf(selected.first()) <= kMaxEagerDragBytes;
-        if (!eligible) {
-            emit dragOutTooLarge();
+        const QModelIndexList items = selectedItems();
+        if (items.isEmpty())
+            return;
+        // One connection, one thing at a time: the files would not come
+        // before the transfers already waiting are done.
+        if (m_session->pendingTransfers() > 0) {
+            emit statusMessage(QStringLiteral("Wait for the transfer under way to finish, or cancel it, before dragging files out"));
             return;
         }
-        const QModelIndex index = selected.first();
 
-        QGuiApplication::setOverrideCursor(Qt::WaitCursor);
-        bool cursorRestored = false;
-        struct CursorGuard
-        {
-            bool &restored;
-            ~CursorGuard()
-            {
-                if (!restored)
-                    QGuiApplication::restoreOverrideCursor();
-            }
-        } cursorGuard{cursorRestored};
-
-        const QString tempDir = QDir::tempPath() + QStringLiteral("/lvdterm-sftp-drag");
-        QDir().mkpath(tempDir);
-
-        const QString remotePath = m_model->pathForIndex(index);
-        const QString localPath = tempDir + QLatin1Char('/') + m_model->nameOf(index);
-
-        bool ok = false;
-        QEventLoop loop;
-        QMetaObject::Connection okConn =
-            connect(m_session, &SftpSession::operationSucceeded, &loop, [&](const QString &operation, const QString &path) {
-                if (operation == QStringLiteral("download") && path == remotePath) {
-                    ok = true;
-                    loop.quit();
-                }
-            });
-        QMetaObject::Connection failConn =
-            connect(m_session, &SftpSession::operationFailed, &loop, [&](const QString &operation, const QString &path, const QString &) {
-                if (operation == QStringLiteral("download") && path == remotePath)
-                    loop.quit();
-            });
-        // If the active connection changes mid-drag (SftpDock tears this
-        // session down), nothing would ever quit the loop otherwise - it
-        // would hang forever instead of just failing this one drag.
-        QMetaObject::Connection destroyedConn = connect(m_session, &QObject::destroyed, &loop, &QEventLoop::quit);
-
-        m_session->downloadFile(remotePath, localPath);
-        loop.exec();
-        disconnect(okConn);
-        disconnect(failConn);
-        disconnect(destroyedConn);
-
-        if (!ok)
+#ifdef Q_OS_WIN
+        QStringList paths;
+        for (const QModelIndex &index : items)
+            paths << m_model->pathForIndex(index);
+        // The copy can outlast this window: hence the QPointer.
+        SftpDragOut::exec(window()->winId(), m_session->fileSource(), paths, dragPixmap(items, kPointerRoom),
+                          [view = QPointer<SftpBrowserView>(this)](const QString &text) {
+                              if (view)
+                                  emit view->statusMessage(text);
+                          });
+#else
+        constexpr qint64 kMaxEagerDragBytes = 5 * 1024 * 1024; // a few MB transfers near-instantly on any real link
+        qint64 total = 0;
+        bool filesOnly = true;
+        for (const QModelIndex &index : items) {
+            filesOnly = filesOnly && !m_model->isDirectory(index);
+            total += m_model->sizeOf(index);
+        }
+        if (!filesOnly || total > kMaxEagerDragBytes) {
+            emit statusMessage(filesOnly ? QStringLiteral("Too large to drag out - use \"Download...\" instead")
+                                         : QStringLiteral("Folders can't be dragged out - use \"Download...\" instead"));
             return;
+        }
 
-        QGuiApplication::restoreOverrideCursor(); // download's done - let QDrag::exec() show its own drag cursor, not a wait cursor
-        cursorRestored = true;
-
+        const QPixmap pixmap = dragPixmap(items, 0);
+        const QList<QUrl> urls = downloadForDrag(items);
+        if (urls.isEmpty())
+            return;
         auto *mime = new QMimeData;
-        mime->setUrls({QUrl::fromLocalFile(localPath)});
+        mime->setUrls(urls);
         auto *drag = new QDrag(this);
         drag->setMimeData(mime);
+        drag->setPixmap(pixmap);
+        drag->setHotSpot(QPoint(-kPointerRoom, -kPointerRoom)); // below and right of the pointer, which stays readable
         drag->exec(Qt::CopyAction);
+#endif
     }
 
 private:
+    static constexpr int kPointerRoom = 12;
+
+#ifndef Q_OS_WIN
+    // All of them, or nothing if one fails. The window waits meanwhile.
+    QList<QUrl> downloadForDrag(const QModelIndexList &items)
+    {
+        const QString tempDir = QDir::tempPath() + QStringLiteral("/lvdterm-sftp-drag");
+        QDir().mkpath(tempDir);
+
+        QEventLoop loop;
+        qsizetype left = items.size();
+        bool ok = true;
+        auto oneDone = [&](const QString &operation, bool succeeded) {
+            if (operation != QStringLiteral("download")) // the only ones there are: see startDrag()
+                return;
+            ok = ok && succeeded;
+            if (--left == 0)
+                loop.quit();
+        };
+        connect(m_session, &SftpSession::operationSucceeded, &loop, [&](const QString &operation) { oneDone(operation, true); });
+        connect(m_session, &SftpSession::operationFailed, &loop, [&](const QString &operation) { oneDone(operation, false); });
+        // If the active connection changes meanwhile (SftpDock tears this
+        // session down), nothing else would ever end the loop.
+        connect(m_session, &QObject::destroyed, &loop, [&] {
+            ok = false;
+            loop.quit();
+        });
+        connect(m_session, &SftpSession::disconnected, &loop, [&] {
+            ok = false;
+            loop.quit();
+        });
+
+        QList<QUrl> urls;
+        SftpLocalNames localNames;
+        for (const QModelIndex &index : items) {
+            const QString localPath = tempDir + QLatin1Char('/') + localNames.add(m_model->nameOf(index));
+            urls << QUrl::fromLocalFile(localPath);
+            m_session->downloadFile(m_model->pathForIndex(index), localPath);
+        }
+        QGuiApplication::setOverrideCursor(Qt::WaitCursor);
+        loop.exec();
+        QGuiApplication::restoreOverrideCursor();
+        return ok ? urls : QList<QUrl>();
+    }
+#endif
+
+    // What follows the pointer while files are dragged out: an icon and the
+    // name, or how many. `room` is left empty above and to the left of it.
+    QPixmap dragPixmap(const QModelIndexList &items, int room) const
+    {
+        const int iconSize = style()->pixelMetric(QStyle::PM_SmallIconSize, nullptr, this);
+        const bool single = items.size() == 1;
+        const QString label = single ? fontMetrics().elidedText(m_model->nameOf(items.first()), Qt::ElideMiddle, 180)
+                                     : QStringLiteral("%1 items").arg(items.size());
+        const auto icon = single && m_model->isDirectory(items.first()) ? QStyle::SP_DirIcon : QStyle::SP_FileIcon;
+        const QSize size(iconSize + fontMetrics().horizontalAdvance(label) + 20, qMax(iconSize, fontMetrics().height()) + 8);
+        QPixmap pixmap((size + QSize(room, room)) * devicePixelRatioF());
+        pixmap.setDevicePixelRatio(devicePixelRatioF());
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.translate(room, room);
+        painter.setPen(palette().color(QPalette::Highlight));
+        painter.setBrush(palette().color(QPalette::Base));
+        painter.drawRoundedRect(QRectF(0.5, 0.5, size.width() - 1, size.height() - 1), 4, 4);
+        style()->standardIcon(icon, nullptr, this).paint(&painter, QRect(6, (size.height() - iconSize) / 2, iconSize, iconSize));
+        painter.setFont(font());
+        painter.setPen(palette().color(QPalette::Text));
+        painter.drawText(QRect(iconSize + 12, 0, size.width() - iconSize - 14, size.height()), Qt::AlignVCenter | Qt::AlignLeft, label);
+        return pixmap;
+    }
+
     SftpModel *m_model = nullptr;
     SftpSession *m_session = nullptr;
 };
@@ -598,8 +659,7 @@ SftpDock::SftpDock(QWidget *parent)
     connect(m_view, &SftpBrowserView::backRequested, this, &SftpDock::goBack);
     connect(m_view, &SftpBrowserView::forwardRequested, this, &SftpDock::goForward);
     connect(m_view, &SftpBrowserView::deleteRequested, this, &SftpDock::deleteSelected);
-    connect(m_view, &SftpBrowserView::dragOutTooLarge, this,
-            [this] { setStatus(QStringLiteral("Too large to drag out directly - use \"Download...\" instead")); });
+    connect(m_view, &SftpBrowserView::statusMessage, this, &SftpDock::setStatus);
 
     // Explorer-details-view look, with columns the user can actually
     // resize by dragging (reported directly: they couldn't before -
@@ -1310,9 +1370,16 @@ void SftpDock::showItemContextMenu(const QPoint &pos)
     // Right-clicking a row that wasn't already selected should act on
     // that row, not whatever was selected before - same reasoning as the
     // tab bar's own right-click context menu (showTabContextMenu()).
+    QMenu menu(this);
+    const qsizetype selected = m_view->selectedItems().size();
+    if (selected > 1 && m_view->selectionModel()->isSelected(index)) {
+        // The other actions are about one file or folder.
+        connect(menu.addAction(QStringLiteral("Download %1 Items...").arg(selected)), &QAction::triggered, this, &SftpDock::downloadSelected);
+        menu.exec(m_view->viewport()->mapToGlobal(pos));
+        return;
+    }
     m_view->setCurrentIndex(index);
 
-    QMenu menu(this);
     if (!m_model->isDirectory(index)) {
         connect(menu.addAction(QStringLiteral("Edit")), &QAction::triggered, this, [this, index] { openInEditor(index); });
         menu.addSeparator();
@@ -1333,6 +1400,11 @@ void SftpDock::downloadSelected()
     if (!m_session)
         return;
 
+    if (const QModelIndexList items = m_view->selectedItems(); items.size() > 1) {
+        downloadItems(items);
+        return;
+    }
+
     const QModelIndex current = m_view->currentIndex();
     if (!current.isValid()) {
         QMessageBox::information(this, QStringLiteral("Download"), QStringLiteral("Select a file or folder to download."));
@@ -1340,18 +1412,75 @@ void SftpDock::downloadSelected()
     }
 
     if (m_model->isDirectory(current)) {
-        const QString destParent = QFileDialog::getExistingDirectory(this, QStringLiteral("Download Folder To"));
+        const QString destParent = QFileDialog::getExistingDirectory(this, QStringLiteral("Download Folder To"), AppSettings::instance().lastDownloadDirectory());
         if (destParent.isEmpty())
             return;
-        const QString localPath = destParent + QLatin1Char('/') + m_model->nameOf(current);
+        AppSettings::instance().setLastDownloadDirectory(destParent);
+        const QString localPath = QDir(destParent).filePath(sftpLocalName(m_model->nameOf(current)));
         m_session->downloadDirectory(m_model->pathForIndex(current), localPath);
         return;
     }
 
     const QString remotePath = m_model->pathForIndex(current);
-    const QString localPath = QFileDialog::getSaveFileName(this, QStringLiteral("Download File"), m_model->nameOf(current));
-    if (!localPath.isEmpty())
-        m_session->downloadFile(remotePath, localPath);
+    const QString localPath = QFileDialog::getSaveFileName(this, QStringLiteral("Download File"),
+                                                           QDir(AppSettings::instance().lastDownloadDirectory()).filePath(sftpLocalName(m_model->nameOf(current))));
+    if (localPath.isEmpty())
+        return;
+    AppSettings::instance().setLastDownloadDirectory(QFileInfo(localPath).absolutePath());
+    m_session->downloadFile(remotePath, localPath);
+}
+
+// Several at once: one folder to put them in, and one question about what is
+// already there.
+void SftpDock::downloadItems(const QModelIndexList &items)
+{
+    struct Item
+    {
+        QString remotePath;
+        QString localName;
+        bool isDirectory;
+    };
+    // Taken down before asking: the listing can change while a dialog is open.
+    QVector<Item> wanted;
+    SftpLocalNames localNames;
+    for (const QModelIndex &index : items)
+        wanted.append({m_model->pathForIndex(index), localNames.add(m_model->nameOf(index)), m_model->isDirectory(index)});
+    const QPointer<SftpSession> session = m_session;
+
+    const QString destination = QFileDialog::getExistingDirectory(this, QStringLiteral("Download %1 Items To").arg(wanted.size()),
+                                                                  AppSettings::instance().lastDownloadDirectory());
+    if (destination.isEmpty())
+        return;
+    AppSettings::instance().setLastDownloadDirectory(destination);
+
+    const QDir dir(destination);
+    auto isThere = [&dir](const Item &item) { return QFileInfo::exists(dir.filePath(item.localName)); };
+    const auto existing = std::count_if(wanted.cbegin(), wanted.cend(), isThere);
+    if (existing > 0) {
+        QMessageBox box(QMessageBox::Question, QStringLiteral("Download"),
+                        QStringLiteral("%1 of the %2 items are already in \"%3\".").arg(existing).arg(wanted.size()).arg(QDir::toNativeSeparators(destination)),
+                        QMessageBox::Cancel, this);
+        box.setInformativeText(QStringLiteral("Replace overwrites the files; a folder keeps what is only there."));
+        box.addButton(QStringLiteral("Replace"), QMessageBox::AcceptRole);
+        QPushButton *skip = box.addButton(QStringLiteral("Skip These"), QMessageBox::NoRole);
+        box.setDefaultButton(skip);
+        if (box.exec() == QMessageBox::Cancel)
+            return;
+        if (box.clickedButton() == skip)
+            wanted.erase(std::remove_if(wanted.begin(), wanted.end(), isThere), wanted.end());
+    }
+
+    // The connection can have gone, or been exchanged for another pane's.
+    if (!session || session != m_session) {
+        setStatus(QStringLiteral("Not downloaded: the connection changed meanwhile"));
+        return;
+    }
+    for (const Item &item : std::as_const(wanted)) {
+        if (item.isDirectory)
+            session->downloadDirectory(item.remotePath, dir.filePath(item.localName));
+        else
+            session->downloadFile(item.remotePath, dir.filePath(item.localName));
+    }
 }
 
 void SftpDock::uploadFolder()

@@ -12,8 +12,10 @@
 
 #include <cstdio>
 
+#include "core/AppSettings.h"
 #include "core/CommandLine.h"
 #include "core/ConnectionProfile.h"
+#include "sftp/SftpFileSource.h"
 #include "terminal/TerminalView.h"
 #include "transports/loopback/LoopbackTransport.h"
 #include "transports/serial/SerialTransport.h"
@@ -43,6 +45,28 @@ int main(int argc, char **argv)
     QDir().mkpath(work);
     QStandardPaths::setTestModeEnabled(true);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, work + QStringLiteral("/settings"));
+
+    // ---- a remote file's name as a local one: never a path
+    {
+        auto local = [](const char *name) { return sftpLocalName(QString::fromUtf8(name)); };
+        CHECK(local("report 1.txt") == QStringLiteral("report 1.txt") && local(".bashrc") == QStringLiteral(".bashrc"));
+        for (const char *name : {"", ".", "..", "../x", "/etc/passwd", "a/b"}) {
+            const QString safe = local(name);
+            CHECK(!safe.isEmpty() && safe != QStringLiteral(".") && safe != QStringLiteral("..") && !safe.contains(QLatin1Char('/')));
+        }
+#ifdef _WIN32
+        CHECK(local("..\\..\\evil.exe") == QStringLiteral(".._.._evil.exe"));
+        CHECK(local("C:\\x") == QStringLiteral("C__x") && local("12:30?.log") == QStringLiteral("12_30_.log"));
+        CHECK(local("end. .") == QStringLiteral("end") && local("...") == QStringLiteral("_"));
+        CHECK(local("nul") == QStringLiteral("_nul") && local("COM1.txt") == QStringLiteral("_COM1.txt") && local("COM10") == QStringLiteral("COM10"));
+        SftpLocalNames names;
+        CHECK(names.add(QStringLiteral("README.txt")) == QStringLiteral("README.txt"));
+        CHECK(names.add(QStringLiteral("readme.txt")) == QStringLiteral("readme (2).txt"));
+        CHECK(names.add(QStringLiteral("ReadMe.txt")) == QStringLiteral("ReadMe (3).txt"));
+#else
+        CHECK(local("a:b?") == QStringLiteral("a:b?"));
+#endif
+    }
 
     // ---- command line
     {
@@ -108,6 +132,16 @@ int main(int argc, char **argv)
         CHECK(CommandLine::findProfile(saved, QStringLiteral("Prod\\db"), &ambiguous) == &saved[0] && !ambiguous);
         CHECK(CommandLine::findProfile(saved, QStringLiteral("db"), &ambiguous) == &saved[0] && ambiguous);
         CHECK(CommandLine::findProfile(saved, QStringLiteral("nope"), &ambiguous) == nullptr);
+    }
+
+    // ---- the SFTP dock's download folder
+    {
+        AppSettings &settings = AppSettings::instance();
+        const QString downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        settings.setLastDownloadDirectory(work);
+        CHECK(settings.lastDownloadDirectory() == work);
+        settings.setLastDownloadDirectory(work + QStringLiteral("/gone")); // deleted since, or an unplugged drive
+        CHECK(settings.lastDownloadDirectory() == downloads);
     }
 
     // ---- serial line ending

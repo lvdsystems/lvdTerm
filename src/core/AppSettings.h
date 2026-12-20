@@ -133,6 +133,10 @@ public:
     // The tab takes the title the remote program sets (unless the tab was
     // renamed by hand). Off by default. Read when a title arrives.
     bool tabTitleFromProgram() const;
+    // Where the SFTP dock last saved a download: its next one starts there.
+    // The Downloads folder at first, or when that folder is gone.
+    QString lastDownloadDirectory() const;
+    void setLastDownloadDirectory(const QString &path);
     void setTabTitleFromProgram(bool enabled);
 
     // ---- The saved connections tree (ProfileTreeWidget), shared by every

@@ -1,6 +1,8 @@
 #include "AppSettings.h"
 
+#include <QFileInfo>
 #include <QFontDatabase>
+#include <QStandardPaths>
 #include <QUrl>
 
 namespace
@@ -366,6 +368,19 @@ void AppSettings::setBellAction(BellAction action)
     m_settings.setValue(QLatin1String(kBellKey), action == BellAction::Nothing         ? QStringLiteral("none")
                                                  : action == BellAction::FlashAndSound ? QStringLiteral("sound")
                                                                                        : QStringLiteral("flash"));
+}
+
+QString AppSettings::lastDownloadDirectory() const
+{
+    const QString path = m_settings.value(QStringLiteral("sftp/lastDownloadDirectory")).toString();
+    if (!path.isEmpty() && QFileInfo(path).isDir())
+        return path;
+    return QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+}
+
+void AppSettings::setLastDownloadDirectory(const QString &path)
+{
+    m_settings.setValue(QStringLiteral("sftp/lastDownloadDirectory"), path);
 }
 
 bool AppSettings::tabTitleFromProgram() const

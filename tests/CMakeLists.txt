@@ -46,3 +46,8 @@ endfunction()
 lvdterm_add_test(test_core)     # command line, saved connection <-> JSON, serial line ending, session logs
 lvdterm_add_test(test_terminal) # TerminalView: find, title, bell, zoom, scrollback, reconnect, links
 lvdterm_add_test(test_picker)   # split picker, saved-connections tree, export / import
+if(WIN32)
+    lvdterm_add_test(test_dragout) # files dragged out of the SFTP dock, taken by Explorer's own drop target
+    set_target_properties(test_dragout PROPERTIES AUTOMOC ON)
+    target_link_libraries(test_dragout PRIVATE shlwapi)
+endif()

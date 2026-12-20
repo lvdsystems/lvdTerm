@@ -7,6 +7,7 @@
 #include <QEventLoop>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPaintEvent>
 #include <QPushButton>
 #include <QSettings>
 #include <QStandardPaths>
@@ -15,6 +16,7 @@
 
 #include <cstdio>
 
+#include "ScreenWindow.h"
 #include "TerminalDisplay.h"
 #include "core/AppSettings.h"
 #include "terminal/TerminalView.h"
@@ -290,6 +292,74 @@ int main(int argc, char **argv)
         second.resize(760, 420);
         wait(50);
         CHECK(close && close->isVisible());
+    }
+
+    // ---- scrolled back: lines look as they did when they were on the screen
+    {
+        TerminalView pane(factory(), factory, std::nullopt, std::nullopt);
+        pane.setAttribute(Qt::WA_DontShowOnScreen);
+        pane.resize(760, 420);
+        pane.show();
+        pane.connectToHost();
+        auto *d = pane.findChild<Konsole::TerminalDisplay *>();
+        const int rows = d->lines();
+
+        // Every line the same, so a row must not change when the view moves
+        // from the live screen into the scrollback. One ends in a narrow
+        // character, one in a wide one.
+        for (const QByteArray &text : {QByteArray("UDP (17), length 540)"), QByteArray("wide \xe4\xb8\xad")}) {
+            QByteArray block;
+            for (int i = 0; i < rows * 4; ++i)
+                block += text + "\r\n";
+            pane.sendBytes(block);
+            wait(300);
+            auto rowsImage = [&] {
+                const QImage all = d->grab().toImage();
+                return all.copy(0, 0, d->columns() * d->fontWidth() - 20, (rows - 3) * d->fontHeight());
+            };
+            const QImage live = rowsImage();
+            d->screenWindow()->scrollTo(d->screenWindow()->currentLine() - rows - 2);
+            d->updateImage();
+            wait(100);
+            const QImage scrolled = rowsImage();
+            live.save(work + QStringLiteral("/row_live.png"));
+            scrolled.save(work + QStringLiteral("/row_scrolled.png"));
+            CHECK(live == scrolled);
+            d->screenWindow()->scrollTo(d->screenWindow()->lineCount());
+            d->screenWindow()->setTrackOutput(true);
+            d->updateImage();
+        }
+
+        // Going from lines with text to empty ones must repaint them all.
+        struct PaintSpy : QObject
+        {
+            QRegion painted;
+            bool eventFilter(QObject *, QEvent *event) override
+            {
+                if (event->type() == QEvent::Paint)
+                    painted |= static_cast<QPaintEvent *>(event)->region();
+                return false;
+            }
+        } spy;
+        pane.clearBuffer();
+        pane.sendBytes(QByteArray("\r\n").repeated(rows * 2));
+        QByteArray text;
+        for (int i = 0; i < rows * 2; ++i)
+            text += "some text\r\n";
+        pane.sendBytes(text);
+        wait(300);
+        d->installEventFilter(&spy);
+        d->screenWindow()->scrollTo(0); // all empty lines
+        d->updateImage();
+        wait(100);
+        d->removeEventFilter(&spy);
+        int stale = 0;
+        for (int row = 0; row < rows - 2; ++row) {
+            if (!spy.painted.contains(QPoint(d->fontWidth() * 3, row * d->fontHeight() + d->fontHeight() / 2 + 2)))
+                ++stale;
+        }
+        std::printf("rows left unpainted after scrolling to empty lines: %d of %d\n", stale, rows - 2);
+        CHECK(stale == 0);
     }
 
     std::printf(failures ? "FAILED: %d\n" : "ALL OK\n", failures);

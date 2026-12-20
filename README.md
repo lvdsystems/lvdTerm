@@ -86,7 +86,8 @@ the view that actually makes sense for it:
   and ad-hoc connections alike) is restored on the next launch.
 - **SFTP dock**: an Explorer-style details view (Name / Date modified /
   Type / Size) for the currently focused SSH pane's remote filesystem —
-  drag-and-drop upload for files and whole folders (recursive), a
+  drag-and-drop both ways for files and whole folders (dragging out of it:
+  on Windows; a few small files on Linux), a
   right-click context menu (rename/delete/download/permissions), transfers
   queued one after the other with progress and Cancel, and a non-blocking
   toolbar for everything else. Create new files and edit remote text files

@@ -4,12 +4,15 @@
 #include <libssh2_sftp.h>
 
 #include <atomic>
+#include <memory>
 
+#include <QHash>
 #include <QMetaType>
 #include <QObject>
 #include <QPointer>
 #include <QVector>
 
+#include "SftpFileSource.h"
 #include "transports/ssh/SshConnectionSettings.h"
 
 class QTimer;
@@ -86,6 +89,14 @@ public:
     // before clearCancel() do not begin. Each reports "Cancelled".
     void requestCancel() { m_cancel = true; }
 
+    // What others read this host's files through, from any thread.
+    std::shared_ptr<SftpClientFileSource> fileSource() const { return m_fileSource; }
+
+    // For SftpClientFileSource, on this object's own thread; see there.
+    SftpTree collectTree(const QStringList &remotePaths, const std::atomic<bool> &abandoned);
+    SftpChunk readChunk(quint64 stream, const QString &remotePath, qint64 offset, int maxBytes);
+    void closeChunks(quint64 stream);
+
 signals:
     void connected(const QString &homePath);
     // `retryable`: false when trying again by itself would not help or would do
@@ -119,6 +130,7 @@ private:
     bool uploadDirectoryRecursive(const QString &localPath, const QString &remotePath, QString *errorMessage);
     bool downloadDirectoryRecursive(const QString &remotePath, const QString &localPath, QString *errorMessage);
     bool removeRecursively(const QString &path, QString *errorMessage);
+    bool collectFolder(const QString &remotePath, const QString &relativePath, const std::atomic<bool> &abandoned, SftpTree *tree);
 
     SshConnectionSettings m_settings;
     // QPointer, not a raw QObject*: SftpSession can now be destroyed
@@ -133,4 +145,12 @@ private:
     QTimer *m_idleCheck = nullptr; // see checkConnection()
     std::atomic<bool> m_cancel{false}; // see requestCancel()
     bool cancelled(QString *errorMessage) const;
+
+    struct OpenStream
+    {
+        LIBSSH2_SFTP_HANDLE *handle = nullptr;
+        qint64 position = 0;
+    };
+    QHash<quint64, OpenStream> m_openStreams; // see readChunk()
+    const std::shared_ptr<SftpClientFileSource> m_fileSource;
 };

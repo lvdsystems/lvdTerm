@@ -711,6 +711,7 @@ private:
     void drawCharacters(QPainter& painter, const QRect& rect,  const std::u32string& text,
                                            const Character* style, bool invertCharacterColor);
     bool isPlainChar(char16_t c) const;
+    bool isDoubleWidth(int index) const; // lvdterm: of the character at _image[index]
     // draws text with each character placed on the cell grid
     void drawGridText(QPainter& painter, const QRect& rect, const QString& str,
                       const int* cols, int cells, int baseline);

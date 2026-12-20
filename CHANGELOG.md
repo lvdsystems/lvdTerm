@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3
+
+### New Features
+- SFTP dock: the download dialogs open in the folder used for the last
+  download (the Downloads folder the first time), also after a restart.
+- **SFTP dock, dragging files out**: on Windows any files and folders
+  (up to 50,000 at a time), of any size, can be dragged to Explorer or the desktop. The drag
+  starts at once: nothing is downloaded first, Windows fetches the files after
+  the drop, with its own progress window, while lvdterm stays usable. The
+  pointer shows what is being dragged (icon and name, or how many items).
+  Programs that only accept files already on disk refuse the drop. On Linux
+  several files can be dragged, up to 5 MB in all.
+- **SFTP dock, Download** takes several selected files and folders: one folder
+  to put them in, and one question if some are already there (Replace, Skip
+  or Cancel). Right-clicking one of the selected rows keeps the selection.
+
+### Bugfix
+- Scrolling up in a terminal: the last character of a line could be drawn far
+  to the right of its place (since 1.2), and text could stay visible where the
+  lines scrolled to are empty.
+- SFTP downloads of folders: a name Windows can't store (with `:` or `?`, say)
+  no longer stops the download - such characters become `_` - and a name with
+  `\` in it can't end up outside the chosen folder. On Windows, two names
+  that differ only in upper and lower case no longer overwrite each other.
+
 ## 1.2
 
 ### New Features

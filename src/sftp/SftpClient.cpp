@@ -26,6 +26,9 @@ constexpr int kIdleCheckIntervalMs = 30000;
 // which a dead session would have to sit through on top of the check interval.
 constexpr long kReplyTimeoutSeconds = 30;
 
+// More than anyone means to drag; each is a line in what Windows is handed.
+constexpr int kMaxTreeItems = 50000;
+
 QString sftpErrorString(unsigned long code)
 {
     switch (code) {
@@ -56,6 +59,7 @@ QString sftpErrorString(unsigned long code)
 SftpClient::SftpClient(SshConnectionSettings settings, QObject *hostKeyPromptTarget)
     : m_settings(std::move(settings))
     , m_hostKeyPromptTarget(hostKeyPromptTarget)
+    , m_fileSource(std::make_shared<SftpClientFileSource>(this))
 {
     // Needed for directoryListed(QString, QVector<SftpEntry>) to cross
     // the GUI/worker thread boundary via a queued connection.
@@ -66,6 +70,7 @@ SftpClient::SftpClient(SshConnectionSettings settings, QObject *hostKeyPromptTar
 
 SftpClient::~SftpClient()
 {
+    m_fileSource->clientGone();
     teardown();
 }
 
@@ -443,9 +448,10 @@ bool SftpClient::downloadDirectoryRecursive(const QString &remotePath, const QSt
     }
     libssh2_sftp_closedir(handle);
 
+    SftpLocalNames localNames;
     for (const Child &child : children) {
         const QString childRemote = joinPath(remotePath, child.name);
-        const QString childLocal = localPath + QLatin1Char('/') + child.name;
+        const QString childLocal = localPath + QLatin1Char('/') + localNames.add(child.name);
         const bool ok = child.isDirectory ? downloadDirectoryRecursive(childRemote, childLocal, errorMessage)
                                            : downloadFileInternal(childRemote, childLocal, errorMessage);
         if (!ok)
@@ -664,6 +670,175 @@ void SftpClient::setPermissions(const QString &path, int mode)
     emit operationSucceeded(QStringLiteral("permissions"), path);
 }
 
+SftpTree SftpClient::collectTree(const QStringList &remotePaths, const std::atomic<bool> &abandoned)
+{
+    SftpTree tree;
+    if (!m_sftp) {
+        tree.error = QStringLiteral("not connected");
+        return tree;
+    }
+
+    SftpLocalNames localNames;
+    for (const QString &path : remotePaths) {
+        if (abandoned) {
+            tree.error = QStringLiteral("cancelled");
+            return tree;
+        }
+        // What was picked by hand is taken even if it is a link, to a folder too.
+        LIBSSH2_SFTP_ATTRIBUTES attrs = {};
+        if (libssh2_sftp_stat(m_sftp, path.toUtf8().constData(), &attrs) != 0) {
+            tree.error = QStringLiteral("%1: %2").arg(path, lastSftpError());
+            onOperationFailed();
+            return tree;
+        }
+        const bool typeKnown = attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS;
+        const bool isDirectory = typeKnown && LIBSSH2_SFTP_S_ISDIR(attrs.permissions);
+        if (typeKnown && !isDirectory && !LIBSSH2_SFTP_S_ISREG(attrs.permissions)) {
+            ++tree.skipped;
+            continue;
+        }
+        SftpTreeItem item;
+        item.remotePath = path;
+        item.relativePath = localNames.add(path.section(QLatin1Char('/'), -1));
+        item.isDirectory = isDirectory;
+        item.size = !isDirectory && (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ? static_cast<qint64>(attrs.filesize) : 0;
+        item.modifiedTime = (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? static_cast<qint64>(attrs.mtime) : 0;
+        tree.items.append(item);
+        if (isDirectory && !collectFolder(path, item.relativePath, abandoned, &tree)) {
+            onOperationFailed();
+            return tree;
+        }
+    }
+
+    tree.ok = !tree.items.isEmpty();
+    if (!tree.ok)
+        tree.error = QStringLiteral("nothing there that can be copied");
+    return tree;
+}
+
+// False, with tree->error set, only for what ends the whole listing.
+bool SftpClient::collectFolder(const QString &remotePath, const QString &relativePath, const std::atomic<bool> &abandoned, SftpTree *tree)
+{
+    struct Child
+    {
+        QString name;
+        LIBSSH2_SFTP_ATTRIBUTES attrs;
+    };
+    QVector<Child> children;
+
+    LIBSSH2_SFTP_HANDLE *handle = libssh2_sftp_opendir(m_sftp, remotePath.toUtf8().constData());
+    int rc = -1;
+    if (handle) {
+        char nameBuf[1024];
+        LIBSSH2_SFTP_ATTRIBUTES attrs;
+        while ((rc = libssh2_sftp_readdir(handle, nameBuf, sizeof(nameBuf), &attrs)) > 0) {
+            const QString name = QString::fromUtf8(nameBuf, rc);
+            if (name != QStringLiteral(".") && name != QStringLiteral(".."))
+                children.append({name, attrs});
+        }
+    }
+    if (rc < 0) { // no permission to read it, usually
+        if (SshConnectHelper::isConnectionError(m_session)) {
+            tree->error = lastSftpError();
+            return false;
+        }
+        ++tree->skipped;
+    }
+    if (handle)
+        libssh2_sftp_closedir(handle);
+
+    SftpLocalNames localNames;
+    for (Child &child : children) {
+        if (abandoned) {
+            tree->error = QStringLiteral("cancelled");
+            return false;
+        }
+        const QString path = joinPath(remotePath, child.name);
+        LIBSSH2_SFTP_ATTRIBUTES &attrs = child.attrs;
+        bool isLink = false;
+        if ((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) && LIBSSH2_SFTP_S_ISLNK(attrs.permissions)) {
+            isLink = true;
+            attrs = {};
+            if (libssh2_sftp_stat(m_sftp, path.toUtf8().constData(), &attrs) != 0) {
+                if (SshConnectHelper::isConnectionError(m_session)) {
+                    tree->error = lastSftpError();
+                    return false;
+                }
+                ++tree->skipped; // a broken link
+                continue;
+            }
+        }
+        const bool typeKnown = attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS;
+        const bool isDirectory = typeKnown && LIBSSH2_SFTP_S_ISDIR(attrs.permissions);
+        // A link to a folder can lead back up here and never end; a pipe or a
+        // device has no end either.
+        if ((isDirectory && isLink) || (typeKnown && !isDirectory && !LIBSSH2_SFTP_S_ISREG(attrs.permissions))) {
+            ++tree->skipped;
+            continue;
+        }
+        if (tree->items.size() >= kMaxTreeItems) {
+            tree->error = QStringLiteral("more than %1 files - use \"Download...\" instead").arg(kMaxTreeItems);
+            return false;
+        }
+        SftpTreeItem item;
+        item.remotePath = path;
+        item.relativePath = relativePath + QLatin1Char('/') + localNames.add(child.name);
+        item.isDirectory = isDirectory;
+        item.size = !isDirectory && (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ? static_cast<qint64>(attrs.filesize) : 0;
+        item.modifiedTime = (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? static_cast<qint64>(attrs.mtime) : 0;
+        tree->items.append(item);
+        if (isDirectory && !collectFolder(path, item.relativePath, abandoned, tree))
+            return false;
+    }
+    return true;
+}
+
+SftpChunk SftpClient::readChunk(quint64 stream, const QString &remotePath, qint64 offset, int maxBytes)
+{
+    SftpChunk chunk;
+    if (!m_sftp)
+        return chunk;
+
+    if (!m_openStreams.contains(stream)) {
+        LIBSSH2_SFTP_HANDLE *handle = libssh2_sftp_open(m_sftp, remotePath.toUtf8().constData(), LIBSSH2_FXF_READ, 0);
+        if (!handle) {
+            onOperationFailed();
+            return chunk;
+        }
+        m_openStreams.insert(stream, {handle, 0});
+    }
+    OpenStream &open = m_openStreams[stream];
+    if (open.position != offset) {
+        libssh2_sftp_seek64(open.handle, static_cast<libssh2_uint64_t>(offset));
+        open.position = offset;
+    }
+
+    chunk.data.resize(maxBytes);
+    qsizetype done = 0;
+    while (done < maxBytes) {
+        const ssize_t n = libssh2_sftp_read(open.handle, chunk.data.data() + done, static_cast<size_t>(maxBytes - done));
+        if (n < 0) {
+            onOperationFailed(); // can close everything: `open` is not to be used after this
+            return {};
+        }
+        if (n == 0) {
+            chunk.atEnd = true;
+            break;
+        }
+        done += n;
+        open.position += n;
+    }
+    chunk.data.resize(done);
+    chunk.ok = true;
+    return chunk;
+}
+
+void SftpClient::closeChunks(quint64 stream)
+{
+    if (const OpenStream open = m_openStreams.take(stream); open.handle)
+        libssh2_sftp_close(open.handle);
+}
+
 void SftpClient::teardown()
 {
     if (m_idleCheck) {
@@ -674,6 +849,11 @@ void SftpClient::teardown()
 
     if (m_session)
         libssh2_session_set_timeout(m_session, kCloseTimeoutMs);
+    if (m_sftp && !SshConnectHelper::isConnectionError(m_session)) {
+        for (const OpenStream &open : std::as_const(m_openStreams))
+            libssh2_sftp_close(open.handle);
+    }
+    m_openStreams.clear();
     if (m_sftp) {
         libssh2_sftp_shutdown(m_sftp);
         m_sftp = nullptr;

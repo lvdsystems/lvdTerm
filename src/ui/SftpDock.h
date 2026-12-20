@@ -34,16 +34,13 @@ class QDropEvent;
 // entered. Explorer-style single-folder navigation (double-click a
 // folder to enter it, an Up button to go back out) rather than a tree -
 // see enterDirectory()/goUp(). Supports drag-in from Explorer (upload,
-// files or whole folders - recursive) and drag-out to Explorer for a
-// single small file (SftpBrowserView::startDrag() - materialized to a
-// temp file synchronously before the OS drag starts, since Qt's drag API
-// has no cross-platform way to hand Explorer bytes lazily on drop).
-// Anything bigger - a folder, a large file, or a multi-selection - isn't
-// dragged out at all; use "Download..." instead, which is fully
-// non-blocking and streams straight to a chosen destination with no temp
-// file. Toolbar covers up/upload/upload-folder/download/new folder/
-// delete/rename/refresh; delete recurses into non-empty directories (see
-// SftpClient::removeDirectory).
+// files or whole folders - recursive) and drag-out: on Windows any number
+// of files and folders, which Explorer fetches by itself after the drop
+// (SftpDragOut), elsewhere a few small files, downloaded to a temp folder
+// first (see SftpBrowserView::startDrag()). "Download..." takes a
+// multi-selection too. Toolbar covers up/upload/upload-folder/download/
+// new folder/delete/rename/refresh; delete recurses into non-empty
+// directories (see SftpClient::removeDirectory).
 //
 // Not implemented: remote-to-remote copy (SFTP has no native
 // server-side copy; only cut+paste/rename, which is a same-filesystem
@@ -127,6 +124,7 @@ private:
     void attachSession(SftpSession *session); // wires a session's signals to this dock
     static QString connectionKey(const SshConnectionSettings &settings);
     void openInEditor(const QModelIndex &file); // see SftpFileEditor
+    void downloadItems(const QModelIndexList &items); // downloadSelected() with more than one
     bool dropsAccepted() const; // connected, with a folder to drop into
     void showDropOverlay(const QString &targetDir); // the "+ Drop to upload" veil, see DropOverlay
     void hideDropOverlay();

@@ -40,6 +40,10 @@ public:
     // way and those waiting (a folder counts as one).
     int pendingTransfers() const { return m_pendingTransfers; }
 
+    // For reading this host's files piece by piece, from any thread. Can be
+    // kept: it just fails once the session is gone.
+    std::shared_ptr<SftpFileSource> fileSource() const { return m_client->fileSource(); }
+
     // Called by SftpClient (on its worker thread) via a blocking queued
     // invocation - see SshConnectHelper::handshakeAndVerifyHostKey().
     Q_INVOKABLE bool confirmHostKey(const QString &message);

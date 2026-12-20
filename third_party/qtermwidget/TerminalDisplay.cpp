@@ -1491,7 +1491,9 @@ void TerminalDisplay::updateImage()
       if ((newLine[x].rendition & RE_BLINK) != 0) {
         _hasBlinker = true;
       }
-      if (dirtyMask[x] && newLine[x].character)
+      // lvdterm: also where the new cell is empty (the rest of a line in the
+      // scrollback), or the text that was there would stay on the screen
+      if (dirtyMask[x])
         updateLine = true;
     }
     }
@@ -2008,6 +2010,29 @@ QRect TerminalDisplay::calculateTextArea(int topLeftX, int topLeftY, int startCo
           _fontHeight};
 }
 
+// lvdterm: whether the character in a cell of _image also takes the next one.
+// An empty next cell alone doesn't say so: lines in the scrollback are filled up
+// with empty cells after their last character.
+bool TerminalDisplay::isDoubleWidth(int index) const
+{
+    const Character& cell = _image[index];
+    if (cell.character == 0 || _image[qMin(index + 1, _imageSize)].character != 0)
+        return false;
+    char32_t c = cell.character;
+    if (cell.rendition & RE_EXTENDED_CHAR)
+    {
+        ushort length = 0;
+        const uint* chars = ExtendedCharTable::instance.lookupExtendedChar(cell.character, length);
+        if (!chars || length == 0)
+            return false;
+        c = chars[0];
+        if (c >= 0x1F1E6 && c <= 0x1F1FF)
+            return true; // a flag: two regional indicators, a cell each
+    }
+    // a combining mark with nothing to combine with is given two cells
+    return konsole_wcwidth(c) != 1;
+}
+
 void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
 {
   QPoint tL  = contentsRect().topLeft();
@@ -2068,7 +2093,8 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
       }
 
       const bool lineDraw = isLineChar(_image[loc(x,y)]);
-      const bool doubleWidth = (_image[ qMin(loc(x,y)+1,_imageSize) ].character == 0);
+      const bool doubleWidth = isDoubleWidth(loc(x,y));
+      const bool empty = _image[loc(x,y)].character == 0;
       const CharacterColor currentForeground = _image[loc(x,y)].foregroundColor;
       const CharacterColor currentBackground = _image[loc(x,y)].backgroundColor;
       const quint16 currentRendition = _image[loc(x,y)].rendition;
@@ -2079,12 +2105,14 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
 
       // Characters are placed on the cell grid one by one when drawn, so a
       // run only ends where the colours or the style change (or the kind of
-      // character: line graphics, double width).
-      while (x+len <= rlx &&
+      // character: line graphics, double width, or the empty cells after a
+      // line's last character, which are not room for that one to spread into).
+      while (!doubleWidth && x+len <= rlx &&
              _image[loc(x+len,y)].foregroundColor == currentForeground &&
              _image[loc(x+len,y)].backgroundColor == currentBackground &&
              _image[loc(x+len,y)].rendition == currentRendition &&
-             (_image[qMin(loc(x+len,y)+1,_imageSize)].character == 0) == doubleWidth &&
+             (_image[loc(x+len,y)].character == 0) == empty &&
+             !isDoubleWidth(loc(x+len,y)) &&
              isLineChar(_image[loc(x+len,y)]) == lineDraw)
       {
         const int before = p;
@@ -2117,12 +2145,10 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
         }
         _runColumns.insert(_runColumns.end(), p - before, len);
 
-        if (doubleWidth) // assert((_image[loc(x+len,y)+1].character == 0)), see above if condition
-          len++; // Skip trailing part of multi-column character
         len++;
       }
-      if ((x+len < _usedColumns) && (!_image[loc(x+len,y)].character))
-        len++; // Adjust for trailing part of multi-column character
+      if (doubleWidth && x+len < _usedColumns)
+        len++; // the trailing part of a multi-column character
 
          unistr.resize(p);
 

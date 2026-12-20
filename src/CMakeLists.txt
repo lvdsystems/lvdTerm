@@ -89,6 +89,8 @@ add_executable(lvdterm WIN32
     ui/VncWidget.h
     sftp/SftpClient.cpp
     sftp/SftpClient.h
+    sftp/SftpFileSource.cpp
+    sftp/SftpFileSource.h
     sftp/SftpModel.cpp
     sftp/SftpModel.h
     sftp/SftpSession.cpp
@@ -188,6 +190,13 @@ if(WIN32)
         transports/conpty/ConPtyTransport.cpp
         transports/conpty/ConPtyTransport.h
     )
+
+    # Dragging files out of the SFTP dock to Explorer: OLE drag and drop.
+    target_sources(lvdterm PRIVATE
+        ui/SftpDragOut.h
+        ui/SftpDragOut_win.cpp
+    )
+    target_link_libraries(lvdterm PRIVATE ole32 shell32 uuid)
 else()
     # Linux: PtyTransport (the local-shell transport) uses forkpty() -
     # libutil on older glibc (a stub on 2.34+, where it moved into libc).

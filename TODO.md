@@ -165,14 +165,15 @@ Windows port, so the scrollback goes up to 1,000,000 lines in memory instead.
   profile store round-trip, tab order of the dialogs.
 
 Phase 3 is large. If 1.2 has to ship sooner, M2, M3, M8 and the ZMODEM
-part of M5 are the ones to move to 1.3.
+part of M5 are the ones to move to a later version.
 
 Status for 1.2:
 
 - **Done:** M1, M4 (links, input to all panes), M5 (lines, break, echo,
   line ending), M6, M7 (cancel, waiting count, permissions), M9 (command
   line), M10 (`tests/`: `test_core`, `test_terminal`, `test_picker`).
-- **Moved to 1.3:** M2, M3, M8; X/Y/ZMODEM (M5); resuming an interrupted
+- **Moved to a later version** (1.3 only has the terminal scrolling fix and the
+  SFTP dock's drag-out and multiple downloads, see `CHANGELOG.md`): M2, M3, M8; X/Y/ZMODEM (M5); resuming an interrupted
   SFTP transfer (M7); startup commands / macros (M4, see "Macro
   automation"); Italian translation and the new-version check (M9 - the
   interface strings are `QStringLiteral`s today and have to become `tr()`
